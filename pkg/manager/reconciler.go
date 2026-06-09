@@ -86,34 +86,83 @@ func NewInSyncReport(healthyIDs []string) *DriftReport {
 type ReconcileConfig struct {
 	// RuleDirectory is the root path containing YAML rule files.
 	// Subdirectories: network/, filesystem/, process/
-	RuleDirectory string
+	RuleDirectory string `yaml:"rule_directory"`
 
 	// FullSyncInterval is how often the ticker-based full reconciliation runs.
 	// This catches any drift that fsnotify missed. Default: 30s.
-	FullSyncInterval time.Duration
+	FullSyncInterval time.Duration `yaml:"full_sync_interval"`
 
 	// WatchDebounce is how long to wait after a filesystem change before
 	// triggering a reconciliation. Prevents thrashing when an editor
 	// writes multiple files in quick succession. Default: 500ms.
-	WatchDebounce time.Duration
+	WatchDebounce time.Duration `yaml:"watch_debounce"`
 
 	// MaxConsecutiveErrors is how many full sync failures in a row before
 	// the reconciler enters a degraded backoff state. Default: 5.
-	MaxConsecutiveErrors int
+	MaxConsecutiveErrors int `yaml:"max_consecutive_errors"`
+
+	// EnabledSubsystems lists the subsystems whose BPF programs were
+	// successfully loaded. The reconciler silently drops parsed rules
+	// whose Subsystem() isn't in this list — without this filter, the
+	// compiler would still emit IR for rules targeting unavailable maps
+	// (e.g. fs_inode_policy when LSM is disabled), and the injector's
+	// all-or-nothing ApplyAtomic would fail and roll back every other
+	// write too.
+	//
+	// Nil/empty means "accept all" — useful for testing.
+	// Not exposed via YAML — populated by main.go from feature detection.
+	EnabledSubsystems []rules.Subsystem `yaml:"-"`
+
+	// PolicyMaps is the explicit list of eBPF map names the reconciler is
+	// allowed to read and write. Drift detection ONLY snapshots these maps;
+	// entries in any other pinned map are invisible to the reconciler.
+	//
+	// This is the seam that keeps the reconciler from undoing runtime state
+	// written by other components — most importantly, the remediator's
+	// writes to net_runtime_blocklist. Without it, the reconciler iterates
+	// every open map in the injector, treats entries that aren't backed by
+	// a YAML rule as "stale", and deletes them on the next tick.
+	//
+	// Typical value: compiler.PolicyMapNames(). Nil/empty falls back to the
+	// old behaviour (iterate every open map) so existing tests still pass.
+	// Not exposed via YAML — populated by main.go from compiler.
+	PolicyMaps []string `yaml:"-"`
+
+	// AdditiveMaps lists policy maps where value comparison is skipped
+	// during drift detection. The reconciler still adds missing entries
+	// and removes stale ones, but never overwrites an existing entry —
+	// because the kernel mutates the value in place (e.g. xdp_rate_state's
+	// per-prefix counters). Writing the userspace-seeded zero value back
+	// on every reconcile tick would clobber the running state.
+	//
+	// Typical value: compiler.AdditiveMapNames().
+	AdditiveMaps []string `yaml:"-"`
 }
 
 // Validate checks config fields and applies defaults.
+//
+// Zero/unset durations get defaults; explicit negative values are rejected.
+// See CircuitBreakerConfig.Validate for the rationale.
 func (c *ReconcileConfig) Validate() error {
 	if c.RuleDirectory == "" {
 		return fmt.Errorf("reconcile config: rule_directory must not be empty")
 	}
-	if c.FullSyncInterval <= 0 {
+	if c.FullSyncInterval < 0 {
+		return fmt.Errorf("reconcile config: full_sync_interval must not be negative (got %v)", c.FullSyncInterval)
+	}
+	if c.FullSyncInterval == 0 {
 		c.FullSyncInterval = 30 * time.Second
 	}
-	if c.WatchDebounce <= 0 {
+	if c.WatchDebounce < 0 {
+		return fmt.Errorf("reconcile config: watch_debounce must not be negative (got %v)", c.WatchDebounce)
+	}
+	if c.WatchDebounce == 0 {
 		c.WatchDebounce = 500 * time.Millisecond
 	}
-	if c.MaxConsecutiveErrors <= 0 {
+	if c.MaxConsecutiveErrors < 0 {
+		return fmt.Errorf("reconcile config: max_consecutive_errors must not be negative (got %d)", c.MaxConsecutiveErrors)
+	}
+	if c.MaxConsecutiveErrors == 0 {
 		c.MaxConsecutiveErrors = 5
 	}
 	return nil

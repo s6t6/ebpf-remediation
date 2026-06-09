@@ -610,6 +610,14 @@ func (m *DefaultProgramManager) Replace(ctx context.Context, info ProgramInfo) e
 	}
 	coll.Close()
 
+	// Capture the pre-swap info so the rollback path can restore the
+	// original ProgramInfo when the new program fails to attach. The
+	// previous version overwrote old.info with the new info on the
+	// failure path, leaving the manager describing the new program even
+	// after rolling the kernel state back to the old one — every later
+	// Replace/Snapshot would then disagree with the kernel.
+	originalInfo := old.info
+
 	// If attached, try atomic replacement via link.Update
 	if old.attached && old.link != nil {
 		if err := old.link.Update(newProgClone); err != nil {
@@ -628,9 +636,9 @@ func (m *DefaultProgramManager) Replace(ctx context.Context, info ProgramInfo) e
 			// Re-attach with new program
 			l, attachErr := m.attachProgram(old)
 			if attachErr != nil {
-				// Restore old program and try to re-attach
+				// Restore old program and original info, then re-attach.
 				old.prog = oldProg
-				old.info = info
+				old.info = originalInfo
 				newProgClone.Close()
 				// Best effort: try to re-attach old
 				if l2, err2 := m.attachProgram(old); err2 == nil {
@@ -729,6 +737,211 @@ func (m *DefaultProgramManager) Unload(ctx context.Context, name string) error {
 	// Remove from tracking
 	delete(m.programs, name)
 
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Batch operations
+// ---------------------------------------------------------------------------
+
+func (m *DefaultProgramManager) LoadAll(ctx context.Context, programs []ProgramInfo) ([]string, error) {
+	var loaded []string
+	for _, info := range programs {
+		if !m.enabledSubsystems[info.Subsystem] {
+			continue
+		}
+		if err := m.Load(ctx, info); err != nil {
+			return loaded, fmt.Errorf("LoadAll: %w", err)
+		}
+		loaded = append(loaded, info.Name)
+	}
+	return loaded, nil
+}
+
+func (m *DefaultProgramManager) AttachAll(ctx context.Context) ([]string, error) {
+	m.mu.RLock()
+	var names []string
+	for name, mp := range m.programs {
+		if mp.loaded && !mp.attached {
+			names = append(names, name)
+		}
+	}
+	m.mu.RUnlock()
+
+	var attached []string
+	for _, name := range names {
+		if err := m.Attach(ctx, name); err != nil {
+			return attached, fmt.Errorf("AttachAll: %w", err)
+		}
+		attached = append(attached, name)
+	}
+	return attached, nil
+}
+
+func (m *DefaultProgramManager) DetachAll(ctx context.Context) []error {
+	m.mu.RLock()
+	var names []string
+	for name, mp := range m.programs {
+		if mp.attached {
+			names = append(names, name)
+		}
+	}
+	m.mu.RUnlock()
+
+	var errs []error
+	for _, name := range names {
+		if err := m.Detach(ctx, name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+// ---------------------------------------------------------------------------
+// Crash recovery
+// ---------------------------------------------------------------------------
+
+func (m *DefaultProgramManager) Reclaim(ctx context.Context) ([]ProgramInfo, []error) {
+	entries, err := os.ReadDir(m.pinPrefix)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, []error{fmt.Errorf("reclaim: read pin dir: %w", err)}
+	}
+
+	var reclaimed []ProgramInfo
+	var errs []error
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		pinPath := filepath.Join(m.pinPrefix, entry.Name())
+
+		prog, err := ebpf.LoadPinnedProgram(pinPath, nil)
+		if err != nil {
+			// Not a program pin (might be a map pin) — skip silently.
+			continue
+		}
+
+		var progID uint32
+		if info, err := prog.Info(); err == nil {
+			if id, ok := info.ID(); ok {
+				progID = uint32(id)
+			}
+		}
+
+		pi := ProgramInfo{
+			Name:       entry.Name(),
+			PinnedPath: pinPath,
+		}
+
+		m.mu.Lock()
+		m.programs[entry.Name()] = &managedProgram{
+			info:      pi,
+			prog:      prog,
+			loaded:    true,
+			attached:  false,
+			programID: progID,
+		}
+		m.mu.Unlock()
+
+		reclaimed = append(reclaimed, pi)
+	}
+
+	return reclaimed, errs
+}
+
+// ---------------------------------------------------------------------------
+// Observability
+// ---------------------------------------------------------------------------
+
+func (m *DefaultProgramManager) Status(ctx context.Context, name string) (ProgramStatus, error) {
+	m.mu.RLock()
+	mp, exists := m.programs[name]
+	m.mu.RUnlock()
+
+	if !exists {
+		return ProgramStatus{}, fmt.Errorf("status %q: program not found", name)
+	}
+
+	status := ProgramStatus{
+		Info:      mp.info,
+		Loaded:    mp.loaded,
+		Attached:  mp.attached,
+		ProgramID: mp.programID,
+	}
+
+	if mp.prog != nil {
+		if stats, err := mp.prog.Stats(); err == nil {
+			status.RunCount = stats.RunCount
+			status.RunTimeNs = uint64(stats.Runtime)
+		}
+	}
+
+	return status, nil
+}
+
+func (m *DefaultProgramManager) StatusAll(ctx context.Context) ([]ProgramStatus, error) {
+	m.mu.RLock()
+	names := make([]string, 0, len(m.programs))
+	for name := range m.programs {
+		names = append(names, name)
+	}
+	m.mu.RUnlock()
+
+	statuses := make([]ProgramStatus, 0, len(names))
+	for _, name := range names {
+		s, err := m.Status(ctx, name)
+		if err != nil {
+			continue
+		}
+		statuses = append(statuses, s)
+	}
+	return statuses, nil
+}
+
+func (m *DefaultProgramManager) TailCallBudget(_ context.Context, pipeline string) (int, int, error) {
+	used, max := m.budget.get(pipeline)
+	return used, max, nil
+}
+
+// ---------------------------------------------------------------------------
+// RegisterTailCall — populate a pinned PROG_ARRAY slot with a program FD.
+// ---------------------------------------------------------------------------
+
+func (m *DefaultProgramManager) RegisterTailCall(ctx context.Context, mapName, programName string, index uint32) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
+	m.mu.RLock()
+	mp, exists := m.programs[programName]
+	m.mu.RUnlock()
+	if !exists || !mp.loaded || mp.prog == nil {
+		return fmt.Errorf("register tail call: program %q is not loaded", programName)
+	}
+
+	// Open the pinned PROG_ARRAY map.
+	mapPath := filepath.Join(m.pinPrefix, mapName)
+	pm, err := ebpf.LoadPinnedMap(mapPath, nil)
+	if err != nil {
+		return fmt.Errorf("register tail call: open pinned map %q: %w", mapPath, err)
+	}
+	defer pm.Close()
+
+	if pm.Type() != ebpf.ProgramArray {
+		return fmt.Errorf("register tail call: map %q is not PROG_ARRAY (got %s)", mapName, pm.Type())
+	}
+
+	// PROG_ARRAY.Put takes the program FD as the value. cilium/ebpf accepts
+	// a *Program directly and extracts the FD internally.
+	if err := pm.Put(index, mp.prog); err != nil {
+		return fmt.Errorf("register tail call: write %q[%d]=%q: %w", mapName, index, programName, err)
+	}
 	return nil
 }
 

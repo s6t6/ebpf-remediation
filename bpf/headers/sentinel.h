@@ -199,12 +199,17 @@ _Static_assert(sizeof(struct net_value) == 12,
 
 struct rate_state {
     __u64 window_start;    /* ktime_get_ns() at window open            */
-    __u32 packet_count;    /* packets seen in current window            */
-    __u32 _pad;            /* alignment to 16 bytes                     */
+    __u64 packet_count;    /* packets seen in current window           */
 };
 
 _Static_assert(sizeof(struct rate_state) == 16,
-    "rate_state must be 16 bytes for LRU_HASH alignment");
+    "rate_state must be 16 bytes");
+/* packet_count was __u32 prior to the F-006 fix. At 14.88M pps on
+ * minimum-size 10GbE frames the counter would wrap every ~288s,
+ * giving the attacker a ~1ms window of zero-count rate-limiter
+ * bypass each cycle. __u64 takes 39 thousand years to wrap at the
+ * same rate — outlives the heat death of any real attack. The
+ * struct stays 16 bytes because we drop the explicit padding. */
 /* ===================================================================
  * Filesystem map key  (8 bytes)
  *
@@ -216,7 +221,7 @@ _Static_assert(sizeof(struct rate_state) == 16,
  *               FSKeySize = 8
  *
  * Byte map:
- *   [0:8]  inode  — inode number, little-endian
+ *   [0:8]  inode  — inode number, host byte order
  *
  * Why inode and not path?
  *   1. Paths are variable-length; eBPF map keys must be fixed-size.
@@ -227,19 +232,24 @@ _Static_assert(sizeof(struct rate_state) == 16,
  *   4. Attackers cannot bypass by creating symlinks or hardlinks
  *      to a different path — the inode stays the same.
  *
- * Limitation: inode numbers are per-filesystem. If the same inode
- * number exists on two different mount points, both would match.
- * A future version could add a dev_t (device ID) field to
- * disambiguate. For now, this is acceptable because monitored paths
- * are typically on the root filesystem.
+ * Inode numbers are per-filesystem (unique only within a superblock).
+ * Without dev disambiguation, an attacker could mount a tmpfs and
+ * create files until they land on the inode of a protected file,
+ * triggering false matches. We key on the (dev, inode) tuple to
+ * guarantee global uniqueness.
+ *
+ * Layout matches `(__u32 dev, __u64 inode)` so the natural alignment
+ * places inode at offset 8 (8-byte aligned).
  * =================================================================== */
 
 struct fs_key {
-    __u64 inode;           /* [0:8]  little-endian                     */
+    __u32 dev;             /* [0:4]   superblock device ID (s_dev)     */
+    __u32 _pad;            /* [4:8]   alignment, must be 0             */
+    __u64 inode;           /* [8:16]  inode number, host byte order      */
 };
 
-_Static_assert(sizeof(struct fs_key) == 8,
-    "fs_key must be 8 bytes — Go FSKeySize = 8");
+_Static_assert(sizeof(struct fs_key) == 16,
+    "fs_key must be 16 bytes — Go FSKeySize = 16");
 
 /* ===================================================================
  * Filesystem map value  (8 bytes)
@@ -288,18 +298,20 @@ _Static_assert(sizeof(struct fs_value) == 8,
  *               ProcExecKeySize = 8
  *
  * Byte map:
- *   [0:8]  inode  — binary inode, little-endian
+ *   [0:8]  inode  — binary inode, host byte order
  *
  * Used in: lsm/bprm_check_security hook
  * Lookup:  file->f_inode->i_ino from linux_binprm->file
  * =================================================================== */
 
 struct proc_exec_key {
-    __u64 inode;           /* [0:8]  little-endian                     */
+    __u32 dev;             /* [0:4]   superblock device ID             */
+    __u32 _pad;            /* [4:8]   alignment, must be 0             */
+    __u64 inode;           /* [8:16]  binary inode, host byte order      */
 };
 
-_Static_assert(sizeof(struct proc_exec_key) == 8,
-    "proc_exec_key must be 8 bytes — Go ProcExecKeySize = 8");
+_Static_assert(sizeof(struct proc_exec_key) == 16,
+    "proc_exec_key must be 16 bytes — Go ProcExecKeySize = 16");
 
 /* ===================================================================
  * Process setattr policy key  (8 bytes)
@@ -311,7 +323,7 @@ _Static_assert(sizeof(struct proc_exec_key) == 8,
  *               ProcSetattrKeySize = 8
  *
  * Byte map:
- *   [0:8]  inode  — target file inode, little-endian
+ *   [0:8]  inode  — target file inode, host byte order
  *                    0 = wildcard (block ALL setattr operations)
  *
  * Wildcard semantics:
@@ -328,11 +340,13 @@ _Static_assert(sizeof(struct proc_exec_key) == 8,
  * =================================================================== */
 
 struct proc_setattr_key {
-    __u64 inode;           /* [0:8]  little-endian, 0 = wildcard       */
+    __u32 dev;             /* [0:4]   superblock device ID             */
+    __u32 _pad;            /* [4:8]   alignment, must be 0             */
+    __u64 inode;           /* [8:16]  target inode, 0 = wildcard       */
 };
 
-_Static_assert(sizeof(struct proc_setattr_key) == 8,
-    "proc_setattr_key must be 8 bytes — Go ProcSetattrKeySize = 8");
+_Static_assert(sizeof(struct proc_setattr_key) == 16,
+    "proc_setattr_key must be 16 bytes — Go ProcSetattrKeySize = 16");
 
 /* ===================================================================
  * Process capability policy key  (4 bytes)
@@ -344,7 +358,7 @@ _Static_assert(sizeof(struct proc_setattr_key) == 8,
  *               capabilityCodeMap (maps string → uint16)
  *
  * Byte map:
- *   [0:2]  capability  — CAP_* number, little-endian
+ *   [0:2]  capability  — CAP_* number, host byte order
  *   [2:4]  _pad        — alignment padding (zero)
  *
  * Known capability mappings:
@@ -360,7 +374,7 @@ _Static_assert(sizeof(struct proc_setattr_key) == 8,
  * =================================================================== */
 
 struct proc_caps_key {
-    __u16 capability;      /* [0:2]  CAP_* number, little-endian       */
+    __u16 capability;      /* [0:2]  CAP_* number, host byte order       */
     __u16 _pad;            /* [2:4]  alignment, must be 0              */
 };
 
@@ -426,6 +440,12 @@ _Static_assert(sizeof(struct proc_value) == 4,
 #define EVENT_PORT_SCAN_DETECTED  0x0102
 #define EVENT_L7_ANOMALY          0x0103
 #define EVENT_CONNTRACK_NEW       0x0104
+/* EVENT_AUDIT_HIT: rule with action=audit matched. The kernel passed the
+ * packet — this event exists purely for observability. Userspace classifier
+ * maps this to ActionAlertOnly (NOT ActionBlockSource); a previous bug
+ * emitted EVENT_PACKET_BLOCKED for audit matches, which caused the daemon
+ * to auto-block the source from a single packet match. */
+#define EVENT_AUDIT_HIT           0x0105
 
 /* Filesystem events (0x02xx) */
 #define EVENT_FILE_BLOCKED        0x0200
@@ -459,9 +479,9 @@ _Static_assert(sizeof(struct proc_value) == 4,
  * Go cross-ref: pkg/ebpf/types.go  Event struct
  *
  * Byte map:
- *   [0:4]   type       — EVENT_* code, little-endian
- *   [4:12]  timestamp  — ktime_get_ns(), little-endian
- *   [12:16] pid        — tgid (userspace PID), little-endian
+ *   [0:4]   type       — EVENT_* code, host byte order
+ *   [4:12]  timestamp  — ktime_get_ns(), host byte order
+ *   [12:16] pid        — tgid (userspace PID), host byte order
  *   [16:32] comm       — task name, null-terminated
  *
  * Total: 32 bytes
@@ -469,8 +489,8 @@ _Static_assert(sizeof(struct proc_value) == 4,
 
 struct event_hdr {
     __u32 type;                          /* [0:4]   EVENT_* code       */
-    __u64 timestamp;                     /* [4:12]  ktime_get_ns()     */
-    __u32 pid;                           /* [12:16] tgid               */
+    __u32 pid;                           /* [4:8]   tgid               */
+    __u64 timestamp;                     /* [8:16]  ktime_get_ns()     */
     char  comm[SENTINEL_TASK_COMM_LEN];  /* [16:32] task name          */
 };
 
@@ -533,7 +553,7 @@ _Static_assert(sizeof(struct net_event) == 88,
  * or inode_setattr.
  *
  * Byte map (relative to start of fs_event, NOT including hdr):
- *   [0:8]    inode      — file inode, little-endian
+ *   [0:8]    inode      — file inode, host byte order
  *   [8]      action     — SENTINEL_FS_ACTION_* applied
  *   [9]      flags      — copy of policy flags for audit
  *   [10]     hook       — which LSM hook: 0=file_open, 1=inode_setattr
@@ -555,7 +575,7 @@ _Static_assert(sizeof(struct net_event) == 88,
 struct fs_event {
     struct event_hdr hdr;                /* [0:32]   common header     */
 
-    __u64 inode;                         /* [32:40]  little-endian     */
+    __u64 inode;                         /* [32:40]  host byte order     */
     __u8  action;                        /* [40]     action applied    */
     __u8  flags;                         /* [41]     policy flags      */
     __u8  hook;                          /* [42]     hook identifier   */
@@ -575,7 +595,7 @@ _Static_assert(sizeof(struct fs_event) == 56,
  * side), and capable hook matches.
  *
  * Byte map (relative to start of proc_event, NOT including hdr):
- *   [0:8]    inode       — binary or target file inode, little-endian
+ *   [0:8]    inode       — binary or target file inode, host byte order
  *   [8:10]   capability  — CAP_* number (caps events), 0 otherwise
  *   [10]     action      — SENTINEL_PROC_ACTION_* applied
  *   [11]     flags       — copy of policy flags for audit
@@ -592,7 +612,7 @@ _Static_assert(sizeof(struct fs_event) == 56,
 struct proc_event {
     struct event_hdr hdr;                /* [0:32]   common header     */
 
-    __u64 inode;                         /* [32:40]  little-endian     */
+    __u64 inode;                         /* [32:40]  host byte order     */
     __u16 capability;                    /* [40:42]  CAP_* or 0        */
     __u8  action;                        /* [42]     action applied    */
     __u8  flags;                         /* [43]     policy flags      */
@@ -674,19 +694,43 @@ struct drop_counter {
 } while (0)
 
 /*
- * INCREMENT_DROP — atomically increment the per-CPU drop counter.
+ * EMIT_HDR_NETPKT — XDP/TC variant of EMIT_HDR.
+ *
+ * XDP runs in IRQ context and TC programs run in softirq with no
+ * task_struct — bpf_get_current_pid_tgid() and bpf_get_current_comm()
+ * are NOT available there (verifier rejects them with
+ * "unknown func bpf_get_current_pid_tgid"). Network packet events
+ * have no meaningful process context anyway, so pid stays 0 and comm
+ * stays the zero-byte string.
+ */
+#define EMIT_HDR_NETPKT(hdr_ptr, event_type) do {                     \
+    (hdr_ptr)->type      = (event_type);                              \
+    (hdr_ptr)->timestamp = bpf_ktime_get_ns();                        \
+    (hdr_ptr)->pid       = 0;                                         \
+    __builtin_memset(&(hdr_ptr)->comm, 0, sizeof((hdr_ptr)->comm));   \
+} while (0)
+
+/*
+ * INCREMENT_DROP — increment the per-CPU drop counter.
  *
  * @drops_map: pointer to the PERCPU_ARRAY map
  *
  * The map has a single element (key=0). Each CPU has its own copy.
  * Userspace sums across CPUs via DroppedCount().
+ *
+ * No atomic instruction is used here: PERCPU_ARRAY guarantees that
+ * only the current CPU touches its own value, so concurrent updates
+ * are impossible by construction. Using __sync_fetch_and_add on a
+ * per-CPU slot is a fundamental misuse — it forces a cache-line lock
+ * (LOCK prefix on x86_64) for a memory region that has no other
+ * writers. Plain `++` is correct and faster.
  */
 #define INCREMENT_DROP(drops_map) do {                                \
     __u32 _drop_key = 0;                                             \
     struct drop_counter *_dc;                                        \
     _dc = bpf_map_lookup_elem((drops_map), &_drop_key);             \
     if (_dc)                                                         \
-        __sync_fetch_and_add(&_dc->count, 1);                       \
+        _dc->count++;                                                \
 } while (0)
 
 /* ===================================================================
@@ -712,5 +756,6 @@ struct drop_counter {
 #define SENTINEL_MAX_PROC_SETATTR_ENTRIES 4096
 #define SENTINEL_MAX_PROC_CAPS_ENTRIES    64
 #define SENTINEL_MAX_RATE_STATE_ENTRIES   65536
+#define SENTINEL_MAX_RUNTIME_BLOCKLIST    16384
 
 #endif /* __SENTINEL_H__ */

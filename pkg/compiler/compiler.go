@@ -44,6 +44,47 @@ type RuleCompiler interface {
 // Engine — the top-level compilation coordinator.
 // ---------------------------------------------------------------------------
 
+// AdditiveMapNames lists maps where the reconciler manages KEY presence
+// only — value comparison is skipped because the kernel mutates the
+// stored value in place. Re-writing the userspace-seeded zero value on
+// every reconcile tick would clobber the running state (e.g. reset rate
+// limiter counters mid-window).
+//
+// Entries in these maps are still added (Missing) and removed (Stale)
+// in the normal way; only the Modified path is suppressed.
+func AdditiveMapNames() []string {
+	return []string{
+		MapXDPRateState,
+	}
+}
+
+// PolicyMapNames lists every eBPF map the reconciler is responsible for.
+// These are the maps that hold *declarative policy* — entries written from
+// parsed YAML rules. The reconciler reads each one to compute drift and
+// writes corrections to converge.
+//
+// Maps NOT in this list are runtime state maps owned by other components:
+//   - net_runtime_blocklist: written by manager.Remediator on rate-limit /
+//     port-scan events. The reconciler MUST ignore it; otherwise it would
+//     classify the remediator's writes as "stale" entries and delete them.
+//   - xdp_rate_state, drops_network, drops_*: runtime counters / state.
+//   - rb_network, rb_filesystem, rb_process: ring buffers.
+//
+// If a future rule type writes to a new map, add the constant here.
+func PolicyMapNames() []string {
+	return []string{
+		MapNetIngressV4, MapNetEgressV4,
+		MapNetIngressV6, MapNetEgressV6,
+		MapFSInodePolicy,
+		MapProcExecPolicy, MapProcSetattrPolicy, MapProcCapsPolicy,
+		// xdp_rate_state is also reconciler-managed, but only additively
+		// (see AdditiveMapNames). The reconciler must include it in
+		// PolicyMaps so missing/stale detection works; the value-compare
+		// in computeDrift is skipped per-map.
+		MapXDPRateState,
+	}
+}
+
 // Engine orchestrates the full rule→IR pipeline:
 //   1. Validate each rule (calls rule.Validate())
 //   2. Route to the correct RuleCompiler (via CanCompile)

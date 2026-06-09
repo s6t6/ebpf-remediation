@@ -26,7 +26,7 @@ package ebpf
 //     lsmfs   → lsmfs_bpfel.go, lsmfs_bpfel.o
 //     lsmproc → lsmproc_bpfel.go, lsmproc_bpfel.o
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel xdp ../../bpf/xdp_pipeline.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -Wall -Werror
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel tc ../../bpf/tc_egress.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -Wall -Werror
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel lsmfs ../../bpf/lsm_fs.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -Wall -Werror
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel lsmproc ../../bpf/lsm_process.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -Wall -Werror
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel xdp ../../bpf/xdp_pipeline.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -D__x86_64__ -D__LP64__ -mcpu=v3 -Wall -Werror
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel tc ../../bpf/tc_egress.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -D__x86_64__ -D__LP64__ -mcpu=v3 -Wall -Werror
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel lsmfs ../../bpf/lsm_fs.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -D__x86_64__ -D__LP64__ -mcpu=v3 -Wall -Werror
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target bpfel lsmproc ../../bpf/lsm_process.c -- -I/usr/include/x86_64-linux-gnu -I../../bpf/headers -D__TARGET_ARCH_x86 -D__x86_64__ -D__LP64__ -mcpu=v3 -Wall -Werror

@@ -1,0 +1,18 @@
+# Example process rules — block unauthorised privileged binaries.
+rules:
+  - id: deny-nc-exec
+    type: process_exec
+    binary: /usr/bin/nc
+    action: deny
+    remediation:
+      enabled: true
+      dry_run: false
+
+  - id: audit-cap-sys-admin
+    type: process_caps
+    binary: ""
+    capability: cap_sys_admin
+    action: audit
+    remediation:
+      enabled: true
+      dry_run: true

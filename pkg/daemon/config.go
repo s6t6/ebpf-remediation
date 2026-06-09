@@ -38,7 +38,9 @@ type Config struct {
 	CircuitBreaker manager.CircuitBreakerConfig `yaml:"circuit_breaker"`
 
 	// MetricsAddr is the address for the Prometheus /metrics endpoint.
-	// Default: ":9090"
+	// Default: "127.0.0.1:9090" (loopback-only — see Validate for rationale).
+	// Set explicitly to "0.0.0.0:9090" or a specific external IP to expose
+	// it to other hosts.
 	MetricsAddr string `yaml:"metrics_addr"`
 
 	// GRPCAddr is the address for the gRPC management API.
@@ -85,7 +87,13 @@ func (c *Config) Validate() error {
 		c.BPFObjectDir = "/opt/sentinel/bpf"
 	}
 	if c.MetricsAddr == "" {
-		c.MetricsAddr = ":9090"
+		// Default-bind to loopback only. Operators who want remote scrape
+		// must opt in explicitly (e.g., "0.0.0.0:9090" or "10.0.0.5:9090").
+		// Reason: previous default of ":9090" listened on all interfaces,
+		// which meant any host reachable on the daemon's network could
+		// scrape live circuit-breaker state and time their attacks against
+		// it. Loopback default closes that vector.
+		c.MetricsAddr = "127.0.0.1:9090"
 	}
 	if c.GRPCAddr == "" {
 		c.GRPCAddr = ":50051"

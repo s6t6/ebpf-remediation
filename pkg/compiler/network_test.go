@@ -70,15 +70,39 @@ func TestCompileIPv4IngressFull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(irs) != 1 {
-		t.Fatalf("expected 1 IR, got %d", len(irs))
+	// A rate-limited ingress IPv4 rule produces TWO IRs: the policy
+	// entry (net_ingress_v4) plus an LPM-trie seed for xdp_rate_state.
+	// See encodeRateStateKey in network.go.
+	if len(irs) != 2 {
+		t.Fatalf("expected 2 IRs (policy + rate-state seed), got %d", len(irs))
 	}
 
+	// The first IR is the policy entry; rate-state seed is irs[1].
 	ir := irs[0]
 
 	// Verify map name
 	if ir.MapName != MapNetIngressV4 {
 		t.Errorf("map name: expected %q, got %q", MapNetIngressV4, ir.MapName)
+	}
+
+	// Validate the rate-state IR shape: key is {prefixlen:u32, addr:4 bytes}
+	// and value is zeroed (kernel will populate on first matching packet).
+	rs := irs[1]
+	if rs.MapName != MapXDPRateState {
+		t.Errorf("rate-state map name: expected %q, got %q", MapXDPRateState, rs.MapName)
+	}
+	if len(rs.Key) != XDPRateStateKeySize {
+		t.Errorf("rate-state key size: expected %d, got %d", XDPRateStateKeySize, len(rs.Key))
+	}
+	if len(rs.Value) != XDPRateStateValueSize {
+		t.Errorf("rate-state value size: expected %d, got %d", XDPRateStateValueSize, len(rs.Value))
+	}
+	// Value must be all zero — the kernel populates window_start and
+	// packet_count on first packet. Re-writing nonzero would clobber state.
+	for i, b := range rs.Value {
+		if b != 0 {
+			t.Errorf("rate-state value[%d] = %#x, want 0", i, b)
+		}
 	}
 
 	// Verify source tracing
@@ -103,8 +127,8 @@ func TestCompileIPv4IngressFull(t *testing.T) {
 	// [0]    action = 1 (drop)
 	// [1]    flags = 0
 	// [2:4]  padding = 0
-	// [4:8]  pps = 1000 little-endian = {0xE8, 0x03, 0x00, 0x00}
-	// [8:12] burst = 2000 little-endian = {0xD0, 0x07, 0x00, 0x00}
+	// [4:8]  pps = 1000 host byte order = {0xE8, 0x03, 0x00, 0x00}
+	// [8:12] burst = 2000 host byte order = {0xD0, 0x07, 0x00, 0x00}
 	expectedValue := []byte{
 		0x01, 0x00, 0x00, 0x00,
 		0xE8, 0x03, 0x00, 0x00,
@@ -561,14 +585,14 @@ func TestValueRateLimitByteOrder(t *testing.T) {
 
 	val := irs[0].Value
 
-	// PPS at [4:8] in little-endian
-	pps := binary.LittleEndian.Uint32(val[4:8])
+	// PPS at [4:8] in host byte order
+	pps := binary.NativeEndian.Uint32(val[4:8])
 	if pps != 0x01020304 {
 		t.Errorf("pps: expected 0x01020304, got 0x%08x", pps)
 	}
 
-	// Burst at [8:12] in little-endian
-	burst := binary.LittleEndian.Uint32(val[8:12])
+	// Burst at [8:12] in host byte order
+	burst := binary.NativeEndian.Uint32(val[8:12])
 	if burst != 0x05060708 {
 		t.Errorf("burst: expected 0x05060708, got 0x%08x", burst)
 	}

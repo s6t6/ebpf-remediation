@@ -1,0 +1,7 @@
+rules:
+  - id: block-local-tcp-8080
+    type: network_ingress
+    prefix: "127.0.0.1/32"
+    port: 8080
+    protocol: tcp
+    action: drop

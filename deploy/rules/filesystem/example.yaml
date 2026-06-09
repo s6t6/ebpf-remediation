@@ -1,0 +1,26 @@
+# Example filesystem rules — deny tampering with credential files and audit
+# writes under /var/log.
+rules:
+  - id: deny-passwd-write
+    type: fs_block
+    path: /etc/passwd
+    action: deny
+    remediation:
+      enabled: true
+      dry_run: false
+
+  - id: deny-shadow-write
+    type: fs_block
+    path: /etc/shadow
+    action: deny
+    remediation:
+      enabled: true
+      dry_run: false
+
+  - id: audit-syslog
+    type: fs_audit
+    path: /var/log/syslog
+    action: audit
+    remediation:
+      enabled: true
+      dry_run: true

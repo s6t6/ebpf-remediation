@@ -1,0 +1,62 @@
+# Sentinel daemon configuration — example.
+#
+# Drop into /etc/sentinel/config.yaml and start with:
+#   ebpfd --config /etc/sentinel/config.yaml
+
+# Path to the directory containing YAML rule files.
+# Subdirectories: network/, filesystem/, process/
+rule_directory: /etc/sentinel/rules
+
+# Root for pinned eBPF objects. Programs and maps are pinned under
+# subdirectories here so the daemon can reclaim them on restart.
+bpf_pin_path: /sys/fs/bpf/sentinel
+
+# Where compiled CO-RE .o files live. The Makefile installs them here.
+bpf_object_dir: /opt/sentinel/bpf
+
+# Network interface for XDP and TC attachment.
+interface: eth0
+
+# Prometheus /metrics endpoint.
+# Default is "127.0.0.1:9090" — loopback-only. The endpoint leaks live
+# circuit-breaker state and action counts, which an attacker can use to
+# time bursts against the daemon's rate limiter. Only switch to
+# "0.0.0.0:9090" or a specific external IP if your Prometheus scraper
+# runs off-host AND you have other means to restrict access (firewall,
+# mesh policy, sidecar proxy).
+metrics_addr: "127.0.0.1:9090"
+
+# gRPC management API (not yet implemented — reserved).
+grpc_addr: ":50051"
+
+# Log level: debug, info, warn, error.
+log_level: info
+
+# How long the daemon waits for in-flight work during shutdown.
+shutdown_timeout: 10s
+
+# Keep pinned programs across restart for crash recovery. Set to false
+# for a clean uninstall.
+keep_pins_on_shutdown: true
+
+reconciler:
+  # How often the ticker triggers a full reconciliation.
+  full_sync_interval: 30s
+  # Wait this long after a file change before reconciling, to coalesce
+  # rapid editor saves.
+  watch_debounce: 500ms
+  # Consecutive full-sync failures before the reconciler reports unhealthy.
+  max_consecutive_errors: 5
+
+circuit_breaker:
+  # Maximum remediation actions per sliding window before tripping.
+  max_actions_per_window: 100
+  window_duration: 60s
+  # How long the breaker stays open after tripping.
+  cooldown_period: 30s
+  # Suppress duplicate (source, action) pairs within this window.
+  deduplication_window: 10s
+  # Global dry-run — override every rule's dry_run to true.
+  dry_run_mode: false
+  # Require operator confirmation for SafetyConfirmable actions (SIGKILL).
+  confirmable_action_default: true

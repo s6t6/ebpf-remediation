@@ -13,8 +13,9 @@ import "fmt"
 type FSRule struct {
 	ID          string            `yaml:"id"`
 	FSRuleType  RuleType          `yaml:"type"`   // TypeFSBlock or TypeFSAudit
-	Path        string            `yaml:"path"`   // Filesystem path, resolved to inode at compile time
-	Inode       uint64            `yaml:"inode"`  // Populated by compiler if Path is provided
+	Path        string            `yaml:"path"`   // Filesystem path, resolved to (dev,inode) at compile time
+	Device      uint32            `yaml:"device"` // Populated by compiler from Path; manual override possible
+	Inode       uint64            `yaml:"inode"`  // Populated by compiler from Path; manual override possible
 	RuleAction  Action            `yaml:"action"` // deny, audit, kill, suspend
 	Remediation RemediationConfig `yaml:"remediation,omitempty"`
 }
@@ -22,6 +23,14 @@ type FSRule struct {
 func (r *FSRule) RuleID() string       { return r.ID }
 func (r *FSRule) Type() RuleType       { return r.FSRuleType }
 func (r *FSRule) Subsystem() Subsystem { return SubsystemFilesystem }
+
+// WatchedPath returns the filesystem path the compiler will stat() to
+// resolve the inode for this rule. The reconciler uses this to keep
+// its PathWatcher's watch set in sync — when this path is replaced
+// (apt upgrade etc.) the inode changes and the policy map needs to be
+// re-keyed. Returns empty when the rule was hand-keyed by Inode and
+// has no associated path.
+func (r *FSRule) WatchedPath() string { return r.Path }
 
 func (r *FSRule) Validate() error {
 	if r.ID == "" {

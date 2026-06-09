@@ -140,6 +140,11 @@ const (
 	EventPortScanDetected EventType = 0x0102 // Source hit N distinct ports in window
 	EventL7Anomaly        EventType = 0x0103 // TC detected suspicious L7 pattern
 	EventConnTrackNew     EventType = 0x0104 // New connection tracked
+	// EventAuditHit fires when a rule with action=audit matches. The kernel
+	// passed the packet — this is observe-only. Userspace classifier maps
+	// it to ActionAlertOnly. Distinct from EventPacketBlocked so audit-mode
+	// rules don't trigger source auto-blocking.
+	EventAuditHit EventType = 0x0105
 )
 
 // Filesystem event types (0x02xx)
@@ -166,6 +171,7 @@ var eventTypeNames = map[EventType]string{
 	EventPortScanDetected: "port_scan_detected",
 	EventL7Anomaly:        "l7_anomaly",
 	EventConnTrackNew:     "conntrack_new",
+	EventAuditHit:         "audit_hit",
 	EventFileBlocked:      "file_blocked",
 	EventFileAudit:        "file_audit",
 	EventSUIDAttempt:      "suid_attempt",

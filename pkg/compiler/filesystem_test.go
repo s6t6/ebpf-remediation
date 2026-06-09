@@ -15,19 +15,26 @@ import (
 // ===========================================================================
 
 // mockInodeResolver returns a resolver that maps paths to fixed inodes.
+// dev is always 0 in the mock — the dev disambiguation is exercised by
+// kernel tests, not unit tests.
 func mockInodeResolver(mapping map[string]uint64) InodeResolver {
-	return func(path string) (uint64, error) {
+	return func(path string) (uint32, uint64, error) {
 		inode, ok := mapping[path]
 		if !ok {
-			return 0, fmt.Errorf("mock: path %q not found", path)
+			return 0, 0, fmt.Errorf("mock: path %q not found", path)
 		}
-		return inode, nil
+		return 0, inode, nil
 	}
 }
 
 // failingInodeResolver always returns an error.
-func failingInodeResolver(path string) (uint64, error) {
-	return 0, fmt.Errorf("mock: stat failed for %q", path)
+func failingInodeResolver(path string) (uint32, uint64, error) {
+	return 0, 0, fmt.Errorf("mock: stat failed for %q", path)
+}
+
+// keyInode decodes the inode field from a 16-byte (dev,_pad,inode) key.
+func keyInode(key []byte) uint64 {
+	return binary.NativeEndian.Uint64(key[8:16])
 }
 
 // ===========================================================================
@@ -101,11 +108,11 @@ func TestCompileFSBlockWithPath(t *testing.T) {
 		t.Errorf("source rule: expected %q, got %q", "protect-passwd", ir.SourceRuleID)
 	}
 
-	// Verify key: inode 12345 in little-endian
+	// Verify key: inode 12345 in host byte order
 	if len(ir.Key) != FSKeySize {
 		t.Fatalf("key size: expected %d, got %d", FSKeySize, len(ir.Key))
 	}
-	inode := binary.LittleEndian.Uint64(ir.Key)
+	inode := keyInode(ir.Key)
 	if inode != 12345 {
 		t.Errorf("key inode: expected 12345, got %d", inode)
 	}
@@ -144,7 +151,7 @@ func TestCompileFSBlockWithInodeDirectly(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	inode := binary.LittleEndian.Uint64(irs[0].Key)
+	inode := keyInode(irs[0].Key)
 	if inode != 99999 {
 		t.Errorf("expected inode 99999, got %d", inode)
 	}
@@ -414,7 +421,7 @@ func TestCompileFSLargeInode(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := binary.LittleEndian.Uint64(irs[0].Key)
+	got := keyInode(irs[0].Key)
 	if got != largeInode {
 		t.Errorf("inode: expected 0x%016x, got 0x%016x", largeInode, got)
 	}
@@ -447,7 +454,7 @@ func TestCompileFSValuePaddingZeroed(t *testing.T) {
 	}
 
 	// [4:8] reserved should be zero
-	reserved := binary.LittleEndian.Uint32(val[4:8])
+	reserved := binary.NativeEndian.Uint32(val[4:8])
 	if reserved != 0 {
 		t.Errorf("reserved bytes [4:8] should be zero, got %d", reserved)
 	}
@@ -497,7 +504,7 @@ func TestEncodeFSAction(t *testing.T) {
 
 func TestDefaultInodeResolverRealFile(t *testing.T) {
 	// /etc/hostname exists on virtually every Linux system
-	inode, err := DefaultInodeResolver("/etc/hostname")
+	dev, inode, err := DefaultInodeResolver("/etc/hostname")
 	if err != nil {
 		t.Skipf("skipping: /etc/hostname not available: %v", err)
 	}
@@ -505,10 +512,13 @@ func TestDefaultInodeResolverRealFile(t *testing.T) {
 	if inode == 0 {
 		t.Error("expected non-zero inode for /etc/hostname")
 	}
+	if dev == 0 {
+		t.Error("expected non-zero device for /etc/hostname")
+	}
 }
 
 func TestDefaultInodeResolverMissingFile(t *testing.T) {
-	_, err := DefaultInodeResolver("/nonexistent/file/path")
+	_, _, err := DefaultInodeResolver("/nonexistent/file/path")
 	if err == nil {
 		t.Fatal("expected error for nonexistent file")
 	}
@@ -578,7 +588,7 @@ rules:
 	// Verify specific inodes
 	inodes := make(map[uint64]string)
 	for _, ir := range irs {
-		ino := binary.LittleEndian.Uint64(ir.Key)
+		ino := keyInode(ir.Key)
 		inodes[ino] = ir.SourceRuleID
 	}
 

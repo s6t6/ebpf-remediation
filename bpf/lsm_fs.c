@@ -24,7 +24,7 @@
  * Threat coverage:
  *   - Ransomware:     mass write detection (monitored file opens)
  *   - Credential tampering: deny writes to /etc/passwd, /etc/shadow
- *   - Log tampering:  audit writes to /var/log/*
+ *   - Log tampering:  audit writes to /var/log/ tree
  *   - Rootkit staging: deny writes to /lib, /usr/lib, /etc/cron.d
  *   - SUID planting:  detect chmod +s via inode_setattr hook
  *
@@ -60,12 +60,19 @@ char __license[] SEC("license") = "Dual MIT/GPL";
  * struct layouts change.
  * =================================================================== */
 
+struct super_block {
+    unsigned int s_dev;          /* device ID — globally disambiguates inodes */
+} __attribute__((preserve_access_index));
+
 struct inode {
     unsigned long i_ino;
+    unsigned short i_mode;       /* current file mode (used for SUID delta) */
+    struct super_block *i_sb;    /* superblock owning this inode */
 } __attribute__((preserve_access_index));
 
 struct dentry {
     struct inode *d_inode;
+    struct super_block *d_sb;    /* shortcut — same as d_inode->i_sb */
 } __attribute__((preserve_access_index));
 
 struct path {
@@ -270,25 +277,22 @@ int BPF_PROG(sentinel_file_open, struct file *file)
     struct fs_key key = {};
     struct fs_value *val;
     __u64 ino;
+    __u32 dev;
 
-    /* Extract inode number via CO-RE.
-     *
-     * We use f_inode (cached inode pointer) rather than
-     * f_path.dentry.d_inode because:
-     *   1. f_inode is always populated after file allocation
-     *   2. One fewer pointer dereference
-     *   3. f_inode follows the file, not the path (correct for
-     *      hardlinks — same inode, different dentries)
-     */
+    /* Extract inode + superblock device via CO-RE. Inode alone is not
+     * unique (per-superblock); pairing with s_dev gives global uniqueness
+     * and defeats the tmpfs-inode-collision bypass. */
     ino = BPF_CORE_READ(file, f_inode, i_ino);
     if (ino == 0)
         return 0;
+    dev = BPF_CORE_READ(file, f_inode, i_sb, s_dev);
 
     /* Policy lookup */
+    key.dev   = dev;
     key.inode = ino;
     val = bpf_map_lookup_elem(&fs_inode_policy, &key);
     if (!val)
-        return 0;  /* No policy for this inode — allow */
+        return 0;  /* No policy for this (dev, inode) — allow */
 
     return enforce_fs_action(val, ino, SENTINEL_HOOK_FILE_OPEN,
                              0, 0, EVENT_FILE_BLOCKED);
@@ -324,32 +328,45 @@ int BPF_PROG(sentinel_inode_setattr, struct dentry *dentry,
     struct fs_key key = {};
     struct fs_value *val;
     __u64 ino;
+    __u32 dev;
     unsigned int ia_valid;
     unsigned short new_mode;
+    unsigned short old_mode;
     __u32 old_mode_u32 = 0;
     __u32 new_mode_u32 = 0;
     int is_suid_change = 0;
 
-    /* Extract inode from dentry */
+    /* Extract (dev, inode) tuple from dentry */
     ino = BPF_CORE_READ(dentry, d_inode, i_ino);
     if (ino == 0)
         return 0;
+    dev = BPF_CORE_READ(dentry, d_sb, s_dev);
+
+    /* Read the file's CURRENT mode so we can compare against the
+     * requested mode. Without this comparison, any chmod on an
+     * already-SUID binary (e.g. `chmod o-r /usr/bin/passwd`) would
+     * fire EVENT_SUID_ATTEMPT — flooding the SOC with false positives.
+     * We want to alert only when SUID/SGID is being newly ADDED. */
+    old_mode = BPF_CORE_READ(dentry, d_inode, i_mode);
+    old_mode_u32 = (__u32)old_mode;
 
     /* Check what attributes are being changed */
     ia_valid = BPF_CORE_READ(attr, ia_valid);
     new_mode = BPF_CORE_READ(attr, ia_mode);
 
-    /* Detect SUID/SGID bit setting */
+    /* Detect SUID/SGID bit being ADDED (set in new, clear in old). */
     if (ia_valid & ATTR_MODE) {
         new_mode_u32 = (__u32)new_mode;
 
-        if (new_mode & (S_ISUID | S_ISGID)) {
+        unsigned short newly_set = new_mode & ~old_mode;
+        if (newly_set & (S_ISUID | S_ISGID)) {
             is_suid_change = 1;
         }
     }
 
-    /* ----- Level 1: exact inode match ------------------------------- */
+    /* ----- Level 1: exact (dev, inode) match ------------------------ */
 
+    key.dev   = dev;
     key.inode = ino;
     val = bpf_map_lookup_elem(&fs_inode_policy, &key);
 
@@ -361,8 +378,9 @@ int BPF_PROG(sentinel_inode_setattr, struct dentry *dentry,
                                  old_mode_u32, new_mode_u32, event_type);
     }
 
-    /* ----- Level 2: wildcard (inode=0) ------------------------------ */
+    /* ----- Level 2: wildcard (dev=0, inode=0) ----------------------- */
 
+    key.dev   = 0;
     key.inode = 0;
     val = bpf_map_lookup_elem(&fs_inode_policy, &key);
 

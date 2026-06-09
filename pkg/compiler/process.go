@@ -52,26 +52,25 @@ var capabilityCodeMap = map[string]uint16{
 const (
 	// ProcExecKeySize is the key for execution policy.
 	//
-	// C struct:
+	// C struct (must match bpf/headers/sentinel.h proc_exec_key):
 	//   struct proc_exec_key {
-	//       __u64 inode;  // [0:8] binary inode, little-endian
+	//       __u32 dev;     // [0:4]   superblock device ID
+	//       __u32 _pad;    // [4:8]   alignment
+	//       __u64 inode;   // [8:16]  binary inode, host byte order
 	//   };
-	ProcExecKeySize = 8
+	// See FSKeySize for why dev disambiguation matters.
+	ProcExecKeySize = 16
 
 	// ProcSetattrKeySize is the key for setattr policy.
-	// Same as exec — keyed by inode of the file being chmod'd.
-	//
-	// C struct:
-	//   struct proc_setattr_key {
-	//       __u64 inode;  // [0:8] target file inode
-	//   };
-	ProcSetattrKeySize = 8
+	// Same shape as proc_exec_key — (dev, inode) of the file being chmod'd.
+	// dev=0 + inode=0 is the global setattr wildcard.
+	ProcSetattrKeySize = 16
 
 	// ProcCapsKeySize is the key for capability policy.
 	//
 	// C struct:
 	//   struct proc_caps_key {
-	//       __u16 capability;  // [0:2] CAP_* number, little-endian
+	//       __u16 capability;  // [0:2] CAP_* number, host byte order
 	//       __u16 _pad;        // [2:4] alignment
 	//   };
 	ProcCapsKeySize = 4
@@ -175,7 +174,7 @@ func (c *ProcessCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules
 // ---------------------------------------------------------------------------
 
 func (c *ProcessCompiler) compileExec(ctx context.Context, pr *rules.ProcessRule) ([]rules.IR, error) {
-	inode, err := c.getInode(pr, ctx)
+	dev, inode, err := c.getDevInode(pr, ctx)
 	if err != nil {
 		return nil, &rules.CompileError{
 			RuleID: pr.ID,
@@ -191,9 +190,7 @@ func (c *ProcessCompiler) compileExec(ctx context.Context, pr *rules.ProcessRule
 		}
 	}
 
-	key := make([]byte, ProcExecKeySize)
-	binary.LittleEndian.PutUint64(key, inode)
-
+	key := encodeProcKey(dev, inode)
 	value := c.encodeValue(actionCode, pr.Remediation)
 
 	return []rules.IR{
@@ -206,6 +203,16 @@ func (c *ProcessCompiler) compileExec(ctx context.Context, pr *rules.ProcessRule
 	}, nil
 }
 
+// encodeProcKey produces the 16-byte (dev, _pad, inode) key shared by
+// proc_exec_policy and proc_setattr_policy. Layout matches the C struct.
+func encodeProcKey(dev uint32, inode uint64) []byte {
+	key := make([]byte, ProcExecKeySize)
+	binary.NativeEndian.PutUint32(key[0:4], dev)
+	// [4:8] padding stays zero
+	binary.NativeEndian.PutUint64(key[8:16], inode)
+	return key
+}
+
 // ---------------------------------------------------------------------------
 // Setattr compilation: target inode → proc_setattr_policy
 // ---------------------------------------------------------------------------
@@ -213,13 +220,14 @@ func (c *ProcessCompiler) compileExec(ctx context.Context, pr *rules.ProcessRule
 func (c *ProcessCompiler) compileSetattr(ctx context.Context, pr *rules.ProcessRule) ([]rules.IR, error) {
 	// Setattr rules may optionally specify a binary/path to restrict
 	// which files can have their attributes changed.
-	// If no binary/inode is set, we use inode 0 as a wildcard
-	// meaning "block setattr globally" (the BPF program checks for 0).
+	// If no binary/inode is set, the key stays (dev=0, inode=0) — the
+	// BPF wildcard slot meaning "block setattr globally".
+	var dev uint32
 	var inode uint64
 
 	if pr.Binary != "" || pr.Inode != 0 {
 		var err error
-		inode, err = c.getInode(pr, ctx)
+		dev, inode, err = c.getDevInode(pr, ctx)
 		if err != nil {
 			return nil, &rules.CompileError{
 				RuleID: pr.ID,
@@ -236,8 +244,7 @@ func (c *ProcessCompiler) compileSetattr(ctx context.Context, pr *rules.ProcessR
 		}
 	}
 
-	key := make([]byte, ProcSetattrKeySize)
-	binary.LittleEndian.PutUint64(key, inode)
+	key := encodeProcKey(dev, inode)
 
 	value := c.encodeValue(actionCode, pr.Remediation)
 
@@ -273,7 +280,7 @@ func (c *ProcessCompiler) compileCaps(ctx context.Context, pr *rules.ProcessRule
 	}
 
 	key := make([]byte, ProcCapsKeySize)
-	binary.LittleEndian.PutUint16(key[0:2], capCode)
+	binary.NativeEndian.PutUint16(key[0:2], capCode)
 	// key[2:4] = padding, stays zero
 
 	value := c.encodeValue(actionCode, pr.Remediation)
@@ -292,18 +299,18 @@ func (c *ProcessCompiler) compileCaps(ctx context.Context, pr *rules.ProcessRule
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-func (c *ProcessCompiler) getInode(pr *rules.ProcessRule, ctx context.Context) (uint64, error) {
+func (c *ProcessCompiler) getDevInode(pr *rules.ProcessRule, ctx context.Context) (uint32, uint64, error) {
 	if pr.Inode != 0 {
-		return pr.Inode, nil
+		return pr.Device, pr.Inode, nil
 	}
 
 	if pr.Binary == "" {
-		return 0, fmt.Errorf("neither binary path nor inode is set")
+		return 0, 0, fmt.Errorf("neither binary path nor inode is set")
 	}
 
 	select {
 	case <-ctx.Done():
-		return 0, ctx.Err()
+		return 0, 0, ctx.Err()
 	default:
 	}
 

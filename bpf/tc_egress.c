@@ -99,6 +99,43 @@ struct {
 } drops_network SEC(".maps");
 
 /* ===================================================================
+ * Map: net_runtime_blocklist — SHARED with xdp_pipeline.c.
+ *
+ * Auto-remediation writes source IPs into this map. xdp_root reads
+ * it on ingress to short-circuit packets FROM blocked sources;
+ * tc_egress reads it on egress to short-circuit packets TO blocked
+ * destinations. Pinned by name so xdp and tc reference the same
+ * kernel object.
+ *
+ * Without this lookup in tc_egress, the daemon's auto-block is
+ * asymmetric: a compromised host on this machine can still send data
+ * to a known-bad C2 IP even though inbound packets from that IP are
+ * dropped. Symmetric enforcement closes that data-exfiltration path.
+ *
+ * Map shape MUST match the declaration in xdp_pipeline.c.
+ * =================================================================== */
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __be32);
+    __type(value, __u8);
+    __uint(max_entries, SENTINEL_MAX_RUNTIME_BLOCKLIST);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_runtime_blocklist SEC(".maps");
+
+#include "headers/parser.h"
+
+#if 0
+/* ===================================================================
+ * Packet parsing helpers — MOVED to bpf/headers/parser.h.
+ *
+ * The duplicate definitions that lived in this block are now shared
+ * with xdp_pipeline.c via the header. The historical code is preserved
+ * inside #if 0 for one cycle so diffs are easy to read; it will be
+ * deleted in a follow-up. Do not modify here — edit parser.h instead.
+ * =================================================================== */
+
+/* ===================================================================
  * Packet parsing helpers for __sk_buff context.
  *
  * TC programs use __sk_buff, which provides direct packet access
@@ -113,7 +150,7 @@ struct {
  * ------------------------------------------------------------------- */
 
 static __always_inline int
-tc_parse_ethhdr(void **data, void *data_end, struct ethhdr **eth_out)
+parse_ethhdr(void **data, void *data_end, struct ethhdr **eth_out)
 {
     struct ethhdr *eth = *data;
     __u16 eth_type;
@@ -147,7 +184,7 @@ tc_parse_ethhdr(void **data, void *data_end, struct ethhdr **eth_out)
  * ------------------------------------------------------------------- */
 
 static __always_inline int
-tc_parse_iphdr(void **data, void *data_end, struct iphdr **iph_out)
+parse_iphdr(void **data, void *data_end, struct iphdr **iph_out)
 {
     struct iphdr *iph = *data;
     __u32 hdr_len;
@@ -171,11 +208,28 @@ tc_parse_iphdr(void **data, void *data_end, struct iphdr **iph_out)
 }
 
 /* -------------------------------------------------------------------
+ * tc_iphdr_is_fragment — true if this IPv4 packet is a fragment.
+ * Mirror of iphdr_is_fragment() in xdp_pipeline.c — see that comment
+ * for the rationale. Duplicated until parsers are extracted to a
+ * shared header (separate code-quality issue).
+ * ------------------------------------------------------------------- */
+
+#define TC_IP_FRAG_MF_BIT      0x2000
+#define TC_IP_FRAG_OFFSET_MASK 0x1FFF
+
+static __always_inline int
+iphdr_is_fragment(struct iphdr *iph)
+{
+    __u16 frag_off = bpf_ntohs(iph->frag_off);
+    return (frag_off & (TC_IP_FRAG_MF_BIT | TC_IP_FRAG_OFFSET_MASK)) != 0;
+}
+
+/* -------------------------------------------------------------------
  * tc_parse_ipv6hdr — parse IPv6 header (no extension chasing)
  * ------------------------------------------------------------------- */
 
 static __always_inline int
-tc_parse_ipv6hdr(void **data, void *data_end, struct ipv6hdr **ip6h_out)
+parse_ipv6hdr(void **data, void *data_end, struct ipv6hdr **ip6h_out)
 {
     struct ipv6hdr *ip6h = *data;
 
@@ -184,6 +238,96 @@ tc_parse_ipv6hdr(void **data, void *data_end, struct ipv6hdr **ip6h_out)
 
     *ip6h_out = ip6h;
     *data = (void *)(ip6h + 1);
+    return 0;
+}
+
+/* -------------------------------------------------------------------
+ * tc_chase_ipv6_exthdrs — walk IPv6 extension headers (mirror of
+ * chase_ipv6_exthdrs in xdp_pipeline.c). See that file for the
+ * full rationale and constants.
+ * ------------------------------------------------------------------- */
+
+#ifndef IPPROTO_HOPOPTS
+#define IPPROTO_HOPOPTS   0
+#endif
+#ifndef IPPROTO_ROUTING
+#define IPPROTO_ROUTING  43
+#endif
+#ifndef IPPROTO_FRAGMENT
+#define IPPROTO_FRAGMENT 44
+#endif
+#ifndef IPPROTO_DSTOPTS
+#define IPPROTO_DSTOPTS  60
+#endif
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6   58
+#endif
+#ifndef IPPROTO_SCTP
+#define IPPROTO_SCTP    132
+#endif
+
+struct tc_ipv6_ext_hdr {
+    __u8  nexthdr;
+    __u8  hdrextlen;
+};
+
+struct tc_ipv6_frag_hdr {
+    __u8  nexthdr;
+    __u8  reserved;
+    __be16 frag_off;
+    __be32 id;
+};
+
+static __always_inline int
+chase_ipv6_exthdrs(void **cursor, void *data_end, __u8 *proto)
+{
+    void *c = *cursor;
+    __u8 nh = *proto;
+
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        switch (nh) {
+        case IPPROTO_TCP:
+        case IPPROTO_UDP:
+        case IPPROTO_ICMPV6:
+        case IPPROTO_SCTP:
+            *cursor = c;
+            *proto = nh;
+            return 0;
+        case IPPROTO_HOPOPTS:
+        case IPPROTO_ROUTING:
+        case IPPROTO_DSTOPTS: {
+            struct tc_ipv6_ext_hdr *opt = c;
+            if ((void *)(opt + 1) > data_end)
+                return -1;
+            __u32 ext_len = ((__u32)opt->hdrextlen + 1) * 8;
+            if (ext_len > 256)
+                ext_len = 256;
+            if (c + ext_len > data_end)
+                return -1;
+            nh = opt->nexthdr;
+            c += ext_len;
+            break;
+        }
+        case IPPROTO_FRAGMENT: {
+            struct tc_ipv6_frag_hdr *frag = c;
+            if ((void *)(frag + 1) > data_end)
+                return -1;
+            __u16 fo = bpf_ntohs(frag->frag_off);
+            if ((fo >> 3) != 0)
+                return -2;
+            nh = frag->nexthdr;
+            c = (void *)(frag + 1);
+            break;
+        }
+        default:
+            *cursor = c;
+            *proto = nh;
+            return 0;
+        }
+    }
+    *cursor = c;
+    *proto = nh;
     return 0;
 }
 
@@ -198,7 +342,7 @@ struct tc_l4_info {
 };
 
 static __always_inline int
-tc_parse_l4(void *data, void *data_end, __u8 proto, struct tc_l4_info *info)
+tc_parse_l4_DEAD(void *data, void *data_end, __u8 proto, struct tc_l4_info *info)
 {
     info->protocol = proto;
     info->src_port = 0;
@@ -233,6 +377,8 @@ tc_parse_l4(void *data, void *data_end, __u8 proto, struct tc_l4_info *info)
 
     return 0;
 }
+
+#endif /* end of #if 0 historical parser block */
 
 /* ===================================================================
  * Egress prefix lengths — same boundaries as XDP ingress.
@@ -405,7 +551,7 @@ emit_egress_event_v4(__be32 src_addr, __be32 dst_addr,
         return;
     }
 
-    EMIT_HDR(&e->hdr, event_type);
+    EMIT_HDR_NETPKT(&e->hdr, event_type);
 
     e->src_addr4 = src_addr;
     __builtin_memset(e->src_addr6, 0, 16);
@@ -436,7 +582,7 @@ emit_egress_event_v6(const __u8 *src_addr, const __u8 *dst_addr,
         return;
     }
 
-    EMIT_HDR(&e->hdr, event_type);
+    EMIT_HDR_NETPKT(&e->hdr, event_type);
 
     e->src_addr4 = 0;
     __builtin_memcpy(e->src_addr6, src_addr, 16);
@@ -476,14 +622,14 @@ int tc_egress(struct __sk_buff *skb)
     struct ethhdr  *eth;
     struct iphdr   *iph;
     struct ipv6hdr *ip6h;
-    struct tc_l4_info l4 = {};
+    struct l4_info l4 = {};
     struct net_value *val;
 
     int eth_type, ret;
 
     /* ----- Layer 2: Ethernet ---------------------------------------- */
 
-    eth_type = tc_parse_ethhdr(&cursor, data_end, &eth);
+    eth_type = parse_ethhdr(&cursor, data_end, &eth);
     if (eth_type < 0)
         return TC_ACT_OK;
 
@@ -491,11 +637,27 @@ int tc_egress(struct __sk_buff *skb)
 
     switch (eth_type) {
     case ETH_P_IP: {
-        ret = tc_parse_iphdr(&cursor, data_end, &iph);
+        ret = parse_iphdr(&cursor, data_end, &iph);
         if (ret < 0)
             return TC_ACT_OK;
 
-        tc_parse_l4(cursor, data_end, iph->protocol, &l4);
+        /* Drop fragments — trailing fragments have port=0 and bypass
+         * any port-specific policy. See xdp_pipeline.c iphdr_is_fragment. */
+        if (iphdr_is_fragment(iph))
+            return TC_ACT_SHOT;
+
+        /* Runtime blocklist — symmetric with xdp_root's check on src.
+         * On egress we match the DESTINATION IP: traffic TO an
+         * auto-blocked source IP gets dropped. Closes the
+         * data-exfiltration path for any compromised local process
+         * trying to reach a known-bad C2 that ingress already blocked. */
+        {
+            __u8 *blocked = bpf_map_lookup_elem(&net_runtime_blocklist, &iph->daddr);
+            if (blocked)
+                return TC_ACT_SHOT;
+        }
+
+        parse_l4(cursor, data_end, iph->protocol, &l4);
 
         /* Egress: look up DESTINATION address */
         val = egress_lookup_v4(iph->daddr, l4.protocol, l4.dst_port);
@@ -516,11 +678,14 @@ int tc_egress(struct __sk_buff *skb)
             return TC_ACT_OK;
 
         case SENTINEL_NET_ACTION_AUDIT:
+            /* See note in xdp_pipeline.c: audit-action matches MUST emit
+             * EVENT_AUDIT_HIT, not EVENT_PACKET_BLOCKED. The latter would
+             * cause the userspace remediator to auto-block the source. */
             emit_egress_event_v4(
                 iph->saddr, iph->daddr,
                 l4.src_port, l4.dst_port,
                 l4.protocol, SENTINEL_NET_ACTION_AUDIT,
-                EVENT_PACKET_BLOCKED);
+                EVENT_AUDIT_HIT);
             return TC_ACT_OK;
 
         default:
@@ -528,11 +693,20 @@ int tc_egress(struct __sk_buff *skb)
         }
     }
     case ETH_P_IPV6: {
-        ret = tc_parse_ipv6hdr(&cursor, data_end, &ip6h);
+        ret = parse_ipv6hdr(&cursor, data_end, &ip6h);
         if (ret < 0)
             return TC_ACT_OK;
 
-        tc_parse_l4(cursor, data_end, ip6h->nexthdr, &l4);
+        /* Walk extension headers to find the true L4 protocol — same
+         * Destination-Options bypass as in xdp_pipeline.c. */
+        __u8 l4_proto = ip6h->nexthdr;
+        int chase = chase_ipv6_exthdrs(&cursor, data_end, &l4_proto);
+        if (chase == -2)
+            return TC_ACT_SHOT; /* non-first IPv6 fragment */
+        if (chase < 0)
+            return TC_ACT_OK;
+
+        parse_l4(cursor, data_end, l4_proto, &l4);
 
         /* Egress: look up DESTINATION address */
         val = egress_lookup_v6((__u8 *)&ip6h->daddr, l4.protocol, l4.dst_port);
@@ -552,11 +726,13 @@ int tc_egress(struct __sk_buff *skb)
             return TC_ACT_OK;
 
         case SENTINEL_NET_ACTION_AUDIT:
+            /* See note in xdp_pipeline.c: audit-action matches MUST emit
+             * EVENT_AUDIT_HIT, not EVENT_PACKET_BLOCKED. */
             emit_egress_event_v6(
                 (__u8 *)&ip6h->saddr, (__u8 *)&ip6h->daddr,
                 l4.src_port, l4.dst_port,
                 l4.protocol, SENTINEL_NET_ACTION_AUDIT,
-                EVENT_PACKET_BLOCKED);
+                EVENT_AUDIT_HIT);
             return TC_ACT_OK;
 
         default:

@@ -57,12 +57,18 @@ char __license[] SEC("license") = "Dual MIT/GPL";
  * is compiled as a separate compilation unit.
  * =================================================================== */
 
+struct super_block {
+    unsigned int s_dev;          /* device ID — globally disambiguates inodes */
+} __attribute__((preserve_access_index));
+
 struct inode {
     unsigned long i_ino;
+    struct super_block *i_sb;    /* superblock owning this inode */
 } __attribute__((preserve_access_index));
 
 struct dentry {
     struct inode *d_inode;
+    struct super_block *d_sb;    /* shortcut — same as d_inode->i_sb */
 } __attribute__((preserve_access_index));
 
 struct path {
@@ -295,25 +301,25 @@ int BPF_PROG(sentinel_bprm_check, struct linux_binprm *bprm)
     struct proc_exec_key key = {};
     struct proc_value *val;
     __u64 ino;
+    __u32 dev;
 
-    /* Extract binary inode via CO-RE.
+    /* Extract (dev, inode) tuple via CO-RE.
      *
-     * Chain: bprm->file->f_inode->i_ino
-     *
-     * This identifies the binary being executed regardless of
-     * its path. An attacker who copies /bin/bash to /tmp/x
-     * gets a different inode, which won't match an allowlist
-     * entry for the original /bin/bash inode. This is by design —
-     * the allowlist is inode-based, not path-based.
+     * Inode alone is not globally unique — an attacker can mount a
+     * tmpfs and craft a file with the same inode number as an
+     * allowlisted binary, bypassing the exec policy. Pairing with
+     * the superblock device makes the key unambiguous across mounts.
      */
     ino = BPF_CORE_READ(bprm, file, f_inode, i_ino);
     if (ino == 0)
         return 0;
+    dev = BPF_CORE_READ(bprm, file, f_inode, i_sb, s_dev);
 
+    key.dev   = dev;
     key.inode = ino;
     val = bpf_map_lookup_elem(&proc_exec_policy, &key);
     if (!val)
-        return 0;  /* No policy for this binary — allow */
+        return 0;  /* No policy for this (dev, inode) — allow */
 
     return enforce_proc_action(val, ino, 0,
                                SENTINEL_HOOK_BPRM_CHECK,
@@ -346,14 +352,16 @@ int BPF_PROG(sentinel_proc_setattr, struct dentry *dentry,
     struct proc_setattr_key key = {};
     struct proc_value *val;
     __u64 ino;
+    __u32 dev;
     unsigned int ia_valid;
     unsigned short new_mode;
     __u32 event_type;
 
-    /* Extract inode */
+    /* Extract (dev, inode) tuple */
     ino = BPF_CORE_READ(dentry, d_inode, i_ino);
     if (ino == 0)
         return 0;
+    dev = BPF_CORE_READ(dentry, d_sb, s_dev);
 
     /* Check for SUID/SGID modification to select event type */
     ia_valid = BPF_CORE_READ(attr, ia_valid);
@@ -365,16 +373,18 @@ int BPF_PROG(sentinel_proc_setattr, struct dentry *dentry,
         event_type = EVENT_SUID_ATTEMPT;
     }
 
-    /* ----- Level 1: exact inode match ------------------------------- */
+    /* ----- Level 1: exact (dev, inode) match ------------------------ */
 
+    key.dev   = dev;
     key.inode = ino;
     val = bpf_map_lookup_elem(&proc_setattr_policy, &key);
     if (val)
         return enforce_proc_action(val, ino, 0,
                                    SENTINEL_HOOK_SETATTR, event_type);
 
-    /* ----- Level 2: wildcard (inode=0) ------------------------------ */
+    /* ----- Level 2: wildcard (dev=0, inode=0) ----------------------- */
 
+    key.dev   = 0;
     key.inode = 0;
     val = bpf_map_lookup_elem(&proc_setattr_policy, &key);
     if (val)

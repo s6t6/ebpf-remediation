@@ -52,24 +52,14 @@ all: check-tools generate build
 check-tools:
 	@which $(CLANG) > /dev/null 2>&1 || \
 		(echo "ERROR: clang not found. Install clang >= $(MIN_CLANG_VERSION)." && exit 1)
-	@CLANG_VER=
-$$
-($(CLANG) --version | head -1 | grep -oP '\d+' | head -1); \
-		if [ "
-$$
-CLANG_VER" -lt "$(MIN_CLANG_VERSION)" ]; then \
-			echo "ERROR: clang >= $(MIN_CLANG_VERSION) required (found 
-$$
-CLANG_VER)."; \
+	@CLANG_VER=$$($(CLANG) --version | head -1 | grep -oP '\d+' | head -1); \
+		if [ "$$CLANG_VER" -lt "$(MIN_CLANG_VERSION)" ]; then \
+			echo "ERROR: clang >= $(MIN_CLANG_VERSION) required (found $$CLANG_VER)."; \
 			exit 1; \
 		fi
 	@which $(GO) > /dev/null 2>&1 || \
 		(echo "ERROR: go not found." && exit 1)
-	@echo "Tools OK: clang
-$$
-($(CLANG) --version | head -1), go 
-$$
-($(GO) version)"
+	@echo "Tools OK: clang $$($(CLANG) --version | head -1), go $$($(GO) version)"
 
 # Run go generate to compile BPF programs and produce Go bindings.
 # This invokes bpf2go for each program, which runs clang internally.
@@ -113,22 +103,12 @@ bpf-all: $(BPF_SRC:.c=.o)
 verify-bpf: bpf-all
 	@echo "=== Verifying BPF objects ==="
 	@for obj in $(BPF_SRC:.c=.o); do \
-		echo "---
-$$
-obj ---"; \
-		llvm-objdump -h 
-$$
-obj | grep -q '\.text' || \
-			(echo "FAIL:
-$$
-obj has no .text section" && exit 1); \
+		echo "--- $$obj ---"; \
+		llvm-objdump -h $$obj | grep -q '\.text' || \
+			(echo "FAIL: $$obj has no .text section" && exit 1); \
 		echo "  .text section: OK"; \
-		llvm-objdump -h 
-$$
-obj | grep -q '\.maps' || \
-			(echo "FAIL:
-$$
-obj has no .maps section" && exit 1); \
+		llvm-objdump -h $$obj | grep -q '\.maps' || \
+			(echo "FAIL: $$obj has no .maps section" && exit 1); \
 		echo "  .maps section: OK"; \
 	done
 	@echo ""
@@ -166,7 +146,7 @@ vng-test: all
 		--mods=auto \
 		--user root \
 		--pwd \
-		--script-sh "./$(BINARY) --rules-dir=./rules"
+		--script-sh "mkdir -p /sys/fs/bpf && mount -t bpf bpf /sys/fs/bpf/ && ./$(BINARY) --rules=./rules --interface=lo --bpf-object-dir=./pkg/ebpf"
 
 # ---------------------------------------------------------------------------
 # Cleanup

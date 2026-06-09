@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"github.com/s6t6/ebpf-remediation/pkg/ebpf"
@@ -127,48 +128,117 @@ type CircuitBreakerConfig struct {
 	// MaxActionsPerWindow caps total remediation actions in a time window.
 	// After this limit, ALL actions are suppressed until the window resets.
 	// Default: 100 actions per window.
-	MaxActionsPerWindow int
+	MaxActionsPerWindow int `yaml:"max_actions_per_window"`
 
 	// WindowDuration is the sliding window for MaxActionsPerWindow.
 	// Default: 60 seconds.
-	WindowDuration time.Duration
+	WindowDuration time.Duration `yaml:"window_duration"`
 
 	// CooldownPeriod is enforced after a burst. When MaxActionsPerWindow
 	// is hit, the circuit breaker suppresses everything for this duration
 	// before allowing actions again. Default: 30 seconds.
-	CooldownPeriod time.Duration
+	CooldownPeriod time.Duration `yaml:"cooldown_period"`
 
 	// DeduplicationWindow prevents the same (source, action) pair from
 	// being executed twice within this window. Prevents redundant work.
 	// Example: blocking the same IP 1000 times in a second.
 	// Default: 10 seconds.
-	DeduplicationWindow time.Duration
+	DeduplicationWindow time.Duration `yaml:"deduplication_window"`
 
 	// DryRunMode overrides ALL rule-level dry_run settings.
 	// When true globally, no remediation action is ever executed.
 	// Used during initial deployment to validate detection logic.
-	DryRunMode bool
+	DryRunMode bool `yaml:"dry_run_mode"`
 
 	// ConfirmableActionDefault controls what happens to SafetyConfirmable
 	// actions (like SIGKILL) when the rule doesn't explicitly set
 	// require_confirmation. True = require confirmation. False = auto-execute.
 	// Default: true (safe by default).
-	ConfirmableActionDefault bool
+	ConfirmableActionDefault bool `yaml:"confirmable_action_default"`
+
+	// ProtectedSources is a list of CIDR prefixes whose IPs the remediator
+	// will NEVER act on, regardless of what events they trigger. Use this
+	// to protect the server's own addresses, internal management ranges,
+	// and known-good peers from being blocklisted by an attacker who can
+	// spoof source addresses inside the rule's prefix.
+	//
+	// Each entry is parsed with netip.ParsePrefix. Invalid entries cause
+	// Validate() to fail. Empty list = no protection (preserves old
+	// behaviour for existing deployments).
+	//
+	// Example:
+	//   protected_sources:
+	//     - "10.99.0.1/32"       # the server's own IP
+	//     - "10.0.0.0/8"          # internal management network
+	//     - "::1/128"             # IPv6 loopback
+	ProtectedSources []string `yaml:"protected_sources"`
+
+	// MaxDedupEntries caps the dedup LRU cache. The cache prevents the
+	// same (source, action) pair from being remediated repeatedly within
+	// DeduplicationWindow. Without a cap, a volumetric spoofed-source
+	// attack would create one entry per unique source and OOM the daemon
+	// (at 100k pps × 10s window = 1M entries). With the cap, the oldest
+	// entries are evicted to make room.
+	//
+	// Default: 16384. The cap must accommodate the expected diversity of
+	// remediated sources in one DeduplicationWindow.
+	MaxDedupEntries int `yaml:"max_dedup_entries"`
 }
 
 // Validate checks config and applies defaults.
+//
+// Convention: zero/unset values get sensible defaults; explicit negative
+// values are rejected as operator errors. For a security-critical config
+// like the circuit breaker, silently coercing a negative rate limit to
+// the default 100 could mask a serious misconfiguration (typo, paste
+// mistake, shell expansion bug) that leaves the daemon wide open.
 func (c *CircuitBreakerConfig) Validate() error {
-	if c.MaxActionsPerWindow <= 0 {
+	if c.MaxActionsPerWindow < 0 {
+		return fmt.Errorf("circuit_breaker: max_actions_per_window must not be negative (got %d)", c.MaxActionsPerWindow)
+	}
+	if c.MaxActionsPerWindow == 0 {
 		c.MaxActionsPerWindow = 100
 	}
-	if c.WindowDuration <= 0 {
+	if c.WindowDuration < 0 {
+		return fmt.Errorf("circuit_breaker: window_duration must not be negative (got %v)", c.WindowDuration)
+	}
+	if c.WindowDuration == 0 {
 		c.WindowDuration = 60 * time.Second
 	}
-	if c.CooldownPeriod <= 0 {
+	if c.CooldownPeriod < 0 {
+		return fmt.Errorf("circuit_breaker: cooldown_period must not be negative (got %v)", c.CooldownPeriod)
+	}
+	if c.CooldownPeriod == 0 {
 		c.CooldownPeriod = 30 * time.Second
 	}
-	if c.DeduplicationWindow <= 0 {
+	if c.DeduplicationWindow < 0 {
+		return fmt.Errorf("circuit_breaker: deduplication_window must not be negative (got %v)", c.DeduplicationWindow)
+	}
+	if c.DeduplicationWindow == 0 {
 		c.DeduplicationWindow = 10 * time.Second
+	}
+	// Semantic check: if dedup lasts longer than the rate-limit window, an
+	// action gets deduplicated past the point where its old entry rolls
+	// out of the window — so subsequent identical attempts never count
+	// toward the rate limit again, defeating the breaker.
+	if c.DeduplicationWindow > c.WindowDuration {
+		return fmt.Errorf("circuit_breaker: deduplication_window (%v) must be <= window_duration (%v)",
+			c.DeduplicationWindow, c.WindowDuration)
+	}
+	// Validate each protected_sources entry as a CIDR. We don't store the
+	// parsed prefixes here (the slice is the canonical config representation)
+	// — parsing happens again in NewRemediator. Doing it here too gives
+	// operators a clear error at config-load time instead of a runtime fault.
+	for i, s := range c.ProtectedSources {
+		if _, err := netip.ParsePrefix(s); err != nil {
+			return fmt.Errorf("circuit_breaker: protected_sources[%d] %q: %w", i, s, err)
+		}
+	}
+	if c.MaxDedupEntries < 0 {
+		return fmt.Errorf("circuit_breaker: max_dedup_entries must not be negative (got %d)", c.MaxDedupEntries)
+	}
+	if c.MaxDedupEntries == 0 {
+		c.MaxDedupEntries = 16384
 	}
 	return nil
 }

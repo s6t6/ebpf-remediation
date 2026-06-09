@@ -121,4 +121,21 @@ type ProgramManager interface {
 	// pipeline is one of "xdp", "tc_ingress", "tc_egress".
 	// Returns (used, max, error).
 	TailCallBudget(ctx context.Context, pipeline string) (used int, max int, err error)
+
+	// -----------------------------------------------------------------------
+	// Tail-call dispatch setup
+	// -----------------------------------------------------------------------
+
+	// RegisterTailCall writes a loaded program's FD into a pinned PROG_ARRAY
+	// map at the given index, enabling bpf_tail_call from a caller program.
+	//
+	// MUST be called after the target program has been loaded but BEFORE the
+	// caller program is attached — otherwise the very first kernel invocation
+	// of the caller can hit an empty PROG_ARRAY slot and tail-call falls
+	// through.
+	//
+	// The PROG_ARRAY map must already be pinned at pinPrefix/mapName (i.e.,
+	// declared in a .o that has already been loaded). The target program must
+	// be tracked by this ProgramManager (i.e., previously Load()ed).
+	RegisterTailCall(ctx context.Context, mapName, programName string, index uint32) error
 }

@@ -18,6 +18,18 @@ const (
 	MapNetEgressV4  = "net_egress_v4"
 	MapNetIngressV6 = "net_ingress_v6"
 	MapNetEgressV6  = "net_egress_v6"
+
+	// MapXDPRateState holds per-prefix rate-limiter state. The kernel
+	// type is LPM_TRIE keyed by {prefixlen, addr} (8 bytes) with a
+	// 16-byte rate_state value. Userspace seeds entries (one per rule
+	// that has rate_limit set); the XDP program does LPM lookups and
+	// updates the state in place. See bpf/xdp_pipeline.c.
+	MapXDPRateState = "xdp_rate_state"
+
+	// XDPRateStateKeySize matches struct ipv4_lpm_key in xdp_pipeline.c.
+	XDPRateStateKeySize = 8
+	// XDPRateStateValueSize matches struct rate_state in sentinel.h.
+	XDPRateStateValueSize = 16
 )
 
 // ---------------------------------------------------------------------------
@@ -96,7 +108,7 @@ const (
 //   - IP addresses: network byte order (big-endian) — matches packet headers
 //   - Ports: network byte order (big-endian) — matches packet headers
 //   - Protocol: single byte, no endianness concern
-//   - PPS/burst thresholds: host byte order (little-endian on x86_64)
+//   - PPS/burst thresholds: host byte order
 //   - Action codes: single byte, no endianness concern
 type NetworkCompiler struct{}
 
@@ -160,14 +172,50 @@ func (c *NetworkCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules
 		}
 	}
 
-	return []rules.IR{
+	out := []rules.IR{
 		{
 			MapName:      mapName,
 			Key:          key,
 			Value:        value,
 			SourceRuleID: nr.ID,
 		},
-	}, nil
+	}
+
+	// Seed an LPM_TRIE entry for the rule's prefix in xdp_rate_state IF
+	// the rule has a rate_limit. The kernel only rate-limits prefixes
+	// that have a seed entry — the XDP program does an LPM lookup and
+	// passes packets whose source IP doesn't match any seeded prefix.
+	//
+	// Only ingress IPv4 prefixes are seeded today; the rate limiter
+	// stage in xdp_pipeline.c is v4-only (egress rate limiting isn't
+	// implemented). For v6 / egress, the rule still compiles but no
+	// rate-state entry is emitted, so the rate_limit is silently
+	// inactive — documented in NetworkRule.Validate.
+	if nr.RateLimit != nil && nr.Direction == rules.TypeNetworkIngress && c.isV4(masked.Addr()) {
+		rateKey := c.encodeRateStateKey(masked)
+		out = append(out, rules.IR{
+			MapName:      MapXDPRateState,
+			Key:          rateKey,
+			Value:        make([]byte, XDPRateStateValueSize), // zero state — kernel populates
+			SourceRuleID: nr.ID,
+		})
+	}
+
+	return out, nil
+}
+
+// encodeRateStateKey produces the 8-byte LPM_TRIE key {prefixlen, addr}
+// for xdp_rate_state. Layout matches struct ipv4_lpm_key in
+// bpf/xdp_pipeline.c.
+func (c *NetworkCompiler) encodeRateStateKey(p netip.Prefix) []byte {
+	k := make([]byte, XDPRateStateKeySize)
+	// LPM_TRIE key requires prefixlen in HOST byte order (kernel reads
+	// it as a native u32, NOT network byte order). The address bytes
+	// must be in network byte order (4-byte slice from netip.As4()).
+	binary.NativeEndian.PutUint32(k[0:4], uint32(p.Bits()))
+	addr := p.Addr().As4()
+	copy(k[4:8], addr[:])
+	return k
 }
 
 // ---------------------------------------------------------------------------
@@ -270,8 +318,8 @@ func (c *NetworkCompiler) encodeValue(action rules.Action, rateLimit *rules.Rate
 	// val[2:4] = 0     // [2:4] padding
 
 	if rateLimit != nil {
-		binary.LittleEndian.PutUint32(val[4:8], rateLimit.PacketsPerSecond) // [4:8] host byte order
-		binary.LittleEndian.PutUint32(val[8:12], rateLimit.BurstSize)      // [8:12] host byte order
+		binary.NativeEndian.PutUint32(val[4:8], rateLimit.PacketsPerSecond) // [4:8] host byte order
+		binary.NativeEndian.PutUint32(val[8:12], rateLimit.BurstSize)      // [8:12] host byte order
 	}
 
 	return val, nil

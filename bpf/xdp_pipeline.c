@@ -78,24 +78,47 @@ struct {
 } net_ingress_v6 SEC(".maps");
 
 /* ===================================================================
- * Map: xdp_rate_state — per-source-IP rate limiter state (IPv4)
+ * Map: xdp_rate_state — per-PREFIX rate limiter state (IPv4)
  *
- * Key:   __be32              (4 bytes — source IPv4 address)
- * Value: struct rate_state   (16 bytes)
+ * Type:  BPF_MAP_TYPE_LPM_TRIE
+ * Key:   struct ipv4_lpm_key  (8 bytes — {prefixlen, addr})
+ * Value: struct rate_state    (16 bytes — window + counter)
  *
- * LRU_HASH auto-evicts the oldest entry when full. This prevents
- * memory exhaustion under DDoS — an attacker cannot fill the map
- * with unique source IPs because LRU eviction keeps the size bounded.
+ * Per-prefix state instead of per-source. The previous design used
+ * LRU_HASH keyed by source IP, which was vulnerable to spoofed-source
+ * floods: an attacker rotating through 65K random source IPs in the
+ * rule's prefix would churn the LRU and either (a) evict legitimate
+ * users' burst budget, or (b) evict the attacker's own entries —
+ * resetting their packet count to 1 on every hit and neutralising the
+ * rate limiter entirely.
  *
- * A separate v6 rate state map would be needed for IPv6 sources.
- * Deferred until IPv6 rate limiting is required.
+ * With LPM_TRIE keyed by the RULE prefix, all packets from any source
+ * inside that prefix share one rate counter. An attacker spoofing 254
+ * sources in a /24 exhausts the budget in N packets (just like one
+ * source would) — they don't get unlimited budget by rotating IPs.
+ *
+ * Trade-off: legitimate users sharing the same prefix as an attacker
+ * are throttled along with them. For DDoS-style protection on
+ * internet-facing rules this is the right semantic; for granular
+ * per-host policy, write narrower rules (/32 prefixes).
+ *
+ * Entries are populated by the userspace compiler (one per rule with
+ * a rate_limit). The XDP program only reads — no eviction churn.
+ *
+ * BPF_F_NO_PREALLOC is required for LPM_TRIE maps.
  * =================================================================== */
 
+struct ipv4_lpm_key {
+    __u32 prefixlen;            /* 0..32 */
+    __be32 addr;                /* network byte order */
+};
+
 struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __type(key, __be32);
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct ipv4_lpm_key);
     __type(value, struct rate_state);
     __uint(max_entries, SENTINEL_MAX_RATE_STATE_ENTRIES);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_rate_state SEC(".maps");
 
@@ -130,6 +153,37 @@ struct {
     __uint(max_entries, 1);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } drops_network SEC(".maps");
+
+/* ===================================================================
+ * Map: net_runtime_blocklist — IPv4 sources blocked by auto-remediation
+ *
+ * Written exclusively by userspace (manager.Remediator). The kernel
+ * only reads it. Distinct from net_ingress_v4 to keep ephemeral runtime
+ * remediations separate from declarative YAML policy — the reconciler
+ * manages net_ingress_v4, the remediator manages net_runtime_blocklist,
+ * and they never collide.
+ *
+ * Key:   __be32   (source IPv4, network byte order)
+ * Value: __u8     (marker — presence is the signal, value is unused)
+ *
+ * Map type is LRU_HASH so the kernel evicts the least-recently-used
+ * entry when the table is full. A plain HASH would start returning
+ * E2BIG on Put once SENTINEL_MAX_RUNTIME_BLOCKLIST entries were
+ * reached, freezing the blocklist and letting new attackers slip
+ * through. With LRU semantics, the most active blocks survive
+ * (every kernel lookup counts as a use) and stale entries fall off
+ * naturally.
+ *
+ * Go cross-ref: pkg/manager/remediator_impl.go  executeAction(ActionBlockSource)
+ * =================================================================== */
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __be32);
+    __type(value, __u8);
+    __uint(max_entries, SENTINEL_MAX_RUNTIME_BLOCKLIST);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_runtime_blocklist SEC(".maps");
 
 /* ===================================================================
  * Map: xdp_progs — tail call program array
@@ -178,6 +232,20 @@ struct xdp_meta {
 
 _Static_assert(sizeof(struct xdp_meta) == 24,
     "xdp_meta must be 24 bytes for metadata area");
+
+#include "headers/parser.h"
+
+#if 0
+/* ===================================================================
+ * Packet parsing helpers — MOVED to bpf/headers/parser.h.
+ *
+ * The original parser definitions lived here. They have been extracted
+ * to a shared header so xdp_pipeline.c and tc_egress.c consume the same
+ * implementation. The historical block is wrapped in #if 0 below to
+ * preserve diff context for one cycle; it will be removed in a
+ * follow-up. Do not modify — edit parser.h instead.
+ * =================================================================== */
+
 /* ===================================================================
  * Packet parsing helpers
  *
@@ -288,6 +356,33 @@ parse_iphdr(void **data, void *data_end, struct iphdr **iph_out)
 }
 
 /* -------------------------------------------------------------------
+ * iphdr_is_fragment — true if this IPv4 packet is a fragment.
+ *
+ * The frag_off field carries two flags (MF, DF) in the top 3 bits and
+ * a 13-bit fragment offset in the low bits. A packet is a fragment if
+ * EITHER:
+ *   - MF (More Fragments) is set, OR
+ *   - the fragment offset is non-zero (it's a trailing fragment)
+ *
+ * Why drop fragments: only the first fragment contains the L4 (TCP/UDP)
+ * header, so trailing fragments have port=0 and bypass any port-specific
+ * policy. The kernel's defragmentation happens later in the stack; an
+ * XDP_DROP here doesn't affect ordinary clients (servers handle one full
+ * SYN/ACK at the socket layer) but blocks the fragmentation evasion
+ * bypass. The DF (Don't Fragment) bit alone is not a fragment indicator.
+ * ------------------------------------------------------------------- */
+
+#define IP_FRAG_MF_BIT     0x2000  /* More Fragments flag */
+#define IP_FRAG_OFFSET_MASK 0x1FFF /* low 13 bits = fragment offset / 8 */
+
+static __always_inline int
+iphdr_is_fragment(struct iphdr *iph)
+{
+    __u16 frag_off = bpf_ntohs(iph->frag_off);
+    return (frag_off & (IP_FRAG_MF_BIT | IP_FRAG_OFFSET_MASK)) != 0;
+}
+
+/* -------------------------------------------------------------------
  * parse_ipv6hdr — parse IPv6 header (fixed 40 bytes, no extensions)
  *
  * @data:      pointer to current parse position (updated on success)
@@ -317,6 +412,127 @@ parse_ipv6hdr(void **data, void *data_end, struct ipv6hdr **ip6h_out)
     *ip6h_out = ip6h;
     *data = (void *)(ip6h + 1);
 
+    return 0;
+}
+
+/* -------------------------------------------------------------------
+ * chase_ipv6_exthdrs — walk IPv6 extension headers to the L4 protocol.
+ *
+ * @cursor:   in/out — pointer that starts at the byte after the fixed
+ *            IPv6 header; advanced past every ext header consumed
+ * @data_end: end of packet bounds
+ * @proto:    in/out — initially the IPv6 nexthdr field; updated to the
+ *            final transport-layer protocol number
+ *
+ * Returns:
+ *    0 on success (proto is now TCP/UDP/ICMPv6/SCTP/unknown-but-no-more-exts)
+ *   -1 on bounds-check failure (packet too short)
+ *   -2 on non-first IPv6 fragment (caller MUST XDP_DROP — no L4 header)
+ *
+ * Without this chaser an attacker prepends a Destination Options header
+ * (proto 60) before TCP. parse_l4 then sees proto=60, returns port=0,
+ * and every port-specific block rule is bypassed. The kernel handles
+ * extension headers in the network stack for ordinary traffic — this
+ * just makes the XDP/TC layer see what the kernel will see.
+ *
+ * Loop is bounded to 8 iterations to satisfy the verifier and to
+ * limit work on adversarial packets (more headers than that is
+ * almost certainly malicious).
+ * ------------------------------------------------------------------- */
+
+#ifndef IPPROTO_HOPOPTS
+#define IPPROTO_HOPOPTS   0    /* IPv6 Hop-by-Hop options */
+#endif
+#ifndef IPPROTO_ROUTING
+#define IPPROTO_ROUTING  43    /* IPv6 Routing header */
+#endif
+#ifndef IPPROTO_FRAGMENT
+#define IPPROTO_FRAGMENT 44    /* IPv6 Fragment header */
+#endif
+#ifndef IPPROTO_DSTOPTS
+#define IPPROTO_DSTOPTS  60    /* IPv6 Destination options */
+#endif
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6   58
+#endif
+#ifndef IPPROTO_SCTP
+#define IPPROTO_SCTP    132
+#endif
+
+struct ipv6_ext_hdr {
+    __u8  nexthdr;
+    __u8  hdrextlen;  /* in 8-byte units, NOT including first 8 bytes */
+};
+
+struct ipv6_frag_hdr {
+    __u8  nexthdr;
+    __u8  reserved;
+    __be16 frag_off;  /* high 13 bits = offset/8, low 3 = flags */
+    __be32 id;
+};
+
+static __always_inline int
+chase_ipv6_exthdrs(void **cursor, void *data_end, __u8 *proto)
+{
+    void *c = *cursor;
+    __u8 nh = *proto;
+
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        switch (nh) {
+        case IPPROTO_TCP:
+        case IPPROTO_UDP:
+        case IPPROTO_ICMPV6:
+        case IPPROTO_SCTP:
+            *cursor = c;
+            *proto = nh;
+            return 0;
+
+        case IPPROTO_HOPOPTS:
+        case IPPROTO_ROUTING:
+        case IPPROTO_DSTOPTS: {
+            struct ipv6_ext_hdr *opt = c;
+            if ((void *)(opt + 1) > data_end)
+                return -1;
+            __u32 ext_len = ((__u32)opt->hdrextlen + 1) * 8;
+            if (ext_len > 256)
+                ext_len = 256; /* verifier-friendly clamp */
+            if (c + ext_len > data_end)
+                return -1;
+            nh = opt->nexthdr;
+            c += ext_len;
+            break;
+        }
+
+        case IPPROTO_FRAGMENT: {
+            struct ipv6_frag_hdr *frag = c;
+            if ((void *)(frag + 1) > data_end)
+                return -1;
+            /* Non-first fragment (offset != 0) has no L4 header.
+             * Drop it to close the IPv4-style fragmentation bypass. */
+            __u16 fo = bpf_ntohs(frag->frag_off);
+            if ((fo >> 3) != 0)
+                return -2;
+            nh = frag->nexthdr;
+            c = (void *)(frag + 1);
+            break;
+        }
+
+        default:
+            /* Unknown header — let parse_l4 see the value and treat
+             * as "any". Don't bypass — the IP prefix policy still
+             * applies even without ports. */
+            *cursor = c;
+            *proto = nh;
+            return 0;
+        }
+    }
+    /* More than 8 extension headers — very likely malicious. Pass
+     * what we have; parse_l4 will most likely fail and the packet
+     * is treated as protocol=any/port=0, which still hits prefix
+     * policy if configured. */
+    *cursor = c;
+    *proto = nh;
     return 0;
 }
 
@@ -395,6 +611,8 @@ parse_l4(void *data, void *data_end, __u8 proto, struct l4_info *info)
 
     return 0;
 }
+
+#endif /* end of #if 0 historical block */
 
 /* -------------------------------------------------------------------
  * write_meta — store parsed packet metadata for tail-call stages.
@@ -512,6 +730,12 @@ int xdp_root(struct xdp_md *ctx)
         if (ret < 0)
             return XDP_PASS;
 
+        /* Drop fragments — only the first fragment carries the L4
+         * header. Without this check a trailing fragment with port=0
+         * would bypass any port-specific block rule. */
+        if (iphdr_is_fragment(iph))
+            return XDP_DROP;
+
         /* Parse L4 before populating meta — we need protocol + ports */
         ret = parse_l4(cursor, data_end, iph->protocol, &l4);
         if (ret < 0) {
@@ -529,6 +753,16 @@ int xdp_root(struct xdp_md *ctx)
         meta.is_v6     = 0;
         /* meta.src_addr6 stays zeroed (it's IPv4) */
 
+        /* Runtime blocklist (auto-remediation) — short-circuit before
+         * any tail-call work. If the source IP is in the map, drop
+         * immediately. The remediator populates this map from userspace
+         * in response to rate-limit / port-scan events. */
+        {
+            __u8 *blocked = bpf_map_lookup_elem(&net_runtime_blocklist, &meta.src_addr4);
+            if (blocked)
+                return XDP_DROP;
+        }
+
         break;
     }
     case ETH_P_IPV6: {
@@ -536,9 +770,20 @@ int xdp_root(struct xdp_md *ctx)
         if (ret < 0)
             return XDP_PASS;
 
-        ret = parse_l4(cursor, data_end, ip6h->nexthdr, &l4);
+        /* Walk extension headers to the real L4 protocol. Without
+         * this, an attacker prepends a Destination Options header
+         * and the L4 parse sees proto=60 (unknown) → port=0 →
+         * port-specific rules bypassed. */
+        __u8 l4_proto = ip6h->nexthdr;
+        int chase = chase_ipv6_exthdrs(&cursor, data_end, &l4_proto);
+        if (chase == -2)
+            return XDP_DROP; /* non-first IPv6 fragment, no L4 */
+        if (chase < 0)
+            return XDP_PASS; /* malformed ext headers */
+
+        ret = parse_l4(cursor, data_end, l4_proto, &l4);
         if (ret < 0) {
-            l4.protocol = ip6h->nexthdr;
+            l4.protocol = l4_proto;
         }
 
         /* Populate metadata */
@@ -720,7 +965,7 @@ emit_net_event(struct xdp_meta *meta, __u8 action,
         return;
     }
 
-    EMIT_HDR(&e->hdr, event_type);
+    EMIT_HDR_NETPKT(&e->hdr, event_type);
 
     /* Source address */
     e->src_addr4 = meta->src_addr4;
@@ -962,9 +1207,14 @@ int xdp_blocklist(struct xdp_md *ctx)
 
     case SENTINEL_NET_ACTION_AUDIT:
         /* Audit — log the match but pass the packet.
-         * Used for monitoring without enforcement. */
+         * Used for monitoring without enforcement.
+         *
+         * MUST use EVENT_AUDIT_HIT (not EVENT_PACKET_BLOCKED): the
+         * userspace classifier treats EVENT_PACKET_BLOCKED as a signal
+         * to auto-block the source, which would defeat the audit-only
+         * semantics promised by the rule's action: audit YAML setting. */
         emit_net_event(&meta, SENTINEL_NET_ACTION_AUDIT,
-                       val, EVENT_PACKET_BLOCKED);
+                       val, EVENT_AUDIT_HIT);
         /* Fall through to rate limiter — audited traffic is still
          * subject to rate limiting. This prevents an attacker from
          * flooding audit events to overwhelm the logging pipeline. */
@@ -1127,7 +1377,7 @@ emit_rate_event(struct xdp_meta *meta, __u32 pps_current, __u32 pps_limit)
         return;
     }
 
-    EMIT_HDR(&e->hdr, EVENT_RATE_LIMIT_HIT);
+    EMIT_HDR_NETPKT(&e->hdr, EVENT_RATE_LIMIT_HIT);
 
     e->src_addr4 = meta->src_addr4;
     __builtin_memcpy(e->src_addr6, meta->src_addr6, 16);
@@ -1179,61 +1429,58 @@ int xdp_rate_limiter(struct xdp_md *ctx)
         return XDP_PASS;
     }
 
-    /* ----- Rate check ----------------------------------------------- */
+    /* ----- Rate check (per-prefix LPM lookup) ----------------------- */
 
     __u64 now = bpf_ktime_get_ns();
     __u32 effective_limit = pps_limit + burst_size;
 
-    /* Look up existing rate state for this source */
-    struct rate_state *state;
-    state = bpf_map_lookup_elem(&xdp_rate_state, &meta.src_addr4);
-
-    if (state) {
-        /* Entry exists — check if we're in the same window */
-        __u64 elapsed = now - state->window_start;
-
-        if (elapsed >= RATE_WINDOW_NS) {
-            /* Window expired — reset counter for new window.
-             *
-             * Note: this is not perfectly atomic. Two packets on
-             * different CPUs could both see an expired window and
-             * both reset. This is acceptable — it means the counter
-             * might under-count by 1 during window transitions.
-             * For a rate limiter, slight inaccuracy at boundaries
-             * is fine. Perfect accuracy would require a spinlock,
-             * which is not available in XDP context. */
-            state->window_start = now;
-            state->packet_count = 1;
-            return XDP_PASS;
-        }
-
-        /* Same window — increment and check */
-        __u32 new_count = __sync_fetch_and_add(&state->packet_count, 1) + 1;
-
-        if (new_count > effective_limit) {
-            /* Rate exceeded — drop and emit event */
-            emit_rate_event(&meta, new_count, pps_limit);
-            return XDP_DROP;
-        }
-
+    /* LPM_TRIE lookup: find the most-specific rate-limited prefix that
+     * contains the source IP. Entries are populated by userspace, one
+     * per rule with a rate_limit — the XDP program never creates them. */
+    struct ipv4_lpm_key lpm_key = {
+        .prefixlen = 32,
+        .addr      = meta.src_addr4,
+    };
+    struct rate_state *state = bpf_map_lookup_elem(&xdp_rate_state, &lpm_key);
+    if (!state) {
+        /* No rate-limited prefix matches this source. Userspace must
+         * populate xdp_rate_state in sync with rules; if it hasn't,
+         * fail open (pass) rather than fail closed (drop). The drift
+         * reconciler will catch the inconsistency on its next tick. */
         return XDP_PASS;
     }
 
-    /* ----- No existing entry — create one --------------------------- */
+    /* Entry found — check window. */
+    __u64 elapsed = now - state->window_start;
 
-    struct rate_state new_state = {
-        .window_start = now,
-        .packet_count = 1,
-        ._pad         = 0,
-    };
+    if (elapsed >= RATE_WINDOW_NS) {
+        /* Window expired — reset for new window. The race between
+         * CPUs resetting the same counter is bounded: each may set
+         * packet_count=1, but the window_start they write is within
+         * a few ns of each other, so subsequent increments converge
+         * back to a single window. Slight inaccuracy at boundaries
+         * is acceptable for a rate limiter. */
+        state->window_start = now;
+        state->packet_count = 1;
+        return XDP_PASS;
+    }
 
-    /* BPF_NOEXIST: only insert if key doesn't exist. If another CPU
-     * just created an entry for the same source, this fails silently
-     * and we pass the packet. The next packet will find the entry
-     * and increment it. Off-by-one is acceptable. */
-    bpf_map_update_elem(&xdp_rate_state, &meta.src_addr4,
-                        &new_state, BPF_NOEXIST);
+    /* Same window — increment. The atomic is necessary here because
+     * the per-prefix state IS shared across CPUs (unlike the per-CPU
+     * drop counters). packet_count is __u64 to eliminate the 2^32 wrap
+     * that gave an attacker a ~1ms blind window every ~288s at 10GbE
+     * line rate; the 64-bit atomic add is supported on every BPF
+     * platform we target. */
+    __u64 new_count = __sync_fetch_and_add(&state->packet_count, 1) + 1;
 
-    /* First packet in a new window — always pass */
+    if (new_count > effective_limit) {
+        /* The event wire format keeps pps_current as __u32 for backward
+         * compatibility. Truncation is safe within a single window
+         * (RATE_WINDOW_NS ≤ 1s) — no realistic NIC delivers >2^32
+         * packets per second. */
+        emit_rate_event(&meta, (__u32)new_count, pps_limit);
+        return XDP_DROP;
+    }
+
     return XDP_PASS;
 }

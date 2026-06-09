@@ -78,7 +78,7 @@ func TestCompileProcessExecWithBinary(t *testing.T) {
 	if len(ir.Key) != ProcExecKeySize {
 		t.Fatalf("key size: expected %d, got %d", ProcExecKeySize, len(ir.Key))
 	}
-	inode := binary.LittleEndian.Uint64(ir.Key)
+	inode := keyInode(ir.Key)
 	if inode != 55555 {
 		t.Errorf("inode: expected 55555, got %d", inode)
 	}
@@ -113,7 +113,7 @@ func TestCompileProcessExecWithInode(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	inode := binary.LittleEndian.Uint64(irs[0].Key)
+	inode := keyInode(irs[0].Key)
 	if inode != 88888 {
 		t.Errorf("expected inode 88888, got %d", inode)
 	}
@@ -195,7 +195,7 @@ func TestCompileProcessSetattrWildcard(t *testing.T) {
 		t.Errorf("map name: expected %q, got %q", MapProcSetattrPolicy, ir.MapName)
 	}
 
-	inode := binary.LittleEndian.Uint64(ir.Key)
+	inode := keyInode(ir.Key)
 	if inode != 0 {
 		t.Errorf("expected wildcard inode 0, got %d", inode)
 	}
@@ -224,7 +224,7 @@ func TestCompileProcessSetattrWithBinary(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	inode := binary.LittleEndian.Uint64(irs[0].Key)
+	inode := keyInode(irs[0].Key)
 	if inode != 33333 {
 		t.Errorf("expected inode 33333, got %d", inode)
 	}
@@ -282,7 +282,7 @@ func TestCompileProcessCaps(t *testing.T) {
 	if len(ir.Key) != ProcCapsKeySize {
 		t.Fatalf("key size: expected %d, got %d", ProcCapsKeySize, len(ir.Key))
 	}
-	capNum := binary.LittleEndian.Uint16(ir.Key[0:2])
+	capNum := binary.NativeEndian.Uint16(ir.Key[0:2])
 	if capNum != 21 {
 		t.Errorf("capability: expected 21 (CAP_SYS_ADMIN), got %d", capNum)
 	}
@@ -330,7 +330,7 @@ func TestCompileProcessCapsAllCapabilities(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			gotCode := binary.LittleEndian.Uint16(irs[0].Key[0:2])
+			gotCode := binary.NativeEndian.Uint16(irs[0].Key[0:2])
 			if gotCode != expectedCode {
 				t.Errorf("capability code: expected %d, got %d", expectedCode, gotCode)
 			}

@@ -37,11 +37,18 @@ const (
 const (
 	// FSKeySize is the byte size of a filesystem policy map key.
 	//
-	// C struct:
+	// C struct (must match bpf/headers/sentinel.h fs_key):
 	//   struct fs_key {
-	//       __u64 inode;  // [0:8] inode number, little-endian
+	//       __u32 dev;     // [0:4]   superblock device ID
+	//       __u32 _pad;    // [4:8]   alignment
+	//       __u64 inode;   // [8:16]  inode number, host byte order
 	//   };
-	FSKeySize = 8
+	//
+	// Inode alone is per-superblock; pairing with the device ID makes the
+	// key globally unique and defeats the tmpfs-inode-collision bypass
+	// (where an attacker mounts a tmpfs and crafts a file whose inode
+	// number collides with a protected file's inode on the root FS).
+	FSKeySize = 16
 
 	// FSValueSize is the byte size of a filesystem policy map value.
 	//
@@ -65,24 +72,29 @@ const (
 // InodeResolver — abstraction for testing without real filesystem.
 // ---------------------------------------------------------------------------
 
-// InodeResolver looks up the inode number for a filesystem path.
+// InodeResolver looks up the (device, inode) tuple for a filesystem path.
+// Returning both is required because inodes are unique only within a
+// superblock — see the comment on FSKeySize.
+//
 // Abstracted as a function type so tests can inject a mock resolver
 // that doesn't require the files to actually exist on disk.
-type InodeResolver func(path string) (uint64, error)
+type InodeResolver func(path string) (dev uint32, inode uint64, err error)
 
-// DefaultInodeResolver uses the stat syscall to resolve path → inode.
-func DefaultInodeResolver(path string) (uint64, error) {
+// DefaultInodeResolver uses the stat syscall to resolve path → (dev, inode).
+// On Linux, syscall.Stat_t.Dev is uint64; the low 32 bits hold the
+// kernel's u32 dev_t representation matching super_block.s_dev.
+func DefaultInodeResolver(path string) (uint32, uint64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return 0, fmt.Errorf("stat %q: %w", path, err)
+		return 0, 0, fmt.Errorf("stat %q: %w", path, err)
 	}
 
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, fmt.Errorf("stat %q: unsupported platform (no Stat_t)", path)
+		return 0, 0, fmt.Errorf("stat %q: unsupported platform (no Stat_t)", path)
 	}
 
-	return stat.Ino, nil
+	return uint32(stat.Dev), stat.Ino, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +149,7 @@ func (c *FSCompiler) CanCompile(rule rules.Rule) bool {
 //
 // Steps:
 //  1. Resolve path → inode (if path is set and inode is 0)
-//  2. Encode the inode as an 8-byte little-endian key
+//  2. Encode the inode as an 8-byte host byte order key
 //  3. Encode the action + flags as an 8-byte value
 //  4. Return the IR with source tracing
 func (c *FSCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules.IR, error) {
@@ -155,7 +167,7 @@ func (c *FSCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules.IR, 
 		}
 	}
 
-	inode, err := c.getInode(fr, ctx)
+	dev, inode, err := c.getDevInode(fr, ctx)
 	if err != nil {
 		return nil, &rules.CompileError{
 			RuleID: fr.ID,
@@ -171,7 +183,7 @@ func (c *FSCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules.IR, 
 		}
 	}
 
-	key := c.encodeKey(inode)
+	key := c.encodeKey(dev, inode)
 	value := c.encodeValue(actionCode, fr.Remediation)
 
 	return []rules.IR{
@@ -184,30 +196,40 @@ func (c *FSCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules.IR, 
 	}, nil
 }
 
-// getInode determines the inode for the rule, either from the
-// Inode field directly or by stat-ing the Path.
-func (c *FSCompiler) getInode(fr *rules.FSRule, ctx context.Context) (uint64, error) {
+// getDevInode determines the (dev, inode) tuple for the rule, either from
+// the rule's Device+Inode fields directly or by stat-ing the Path.
+//
+// If only Inode is provided (no Path, no Device), Device defaults to 0
+// which becomes the wildcard entry. That's almost certainly not what an
+// operator wants for a specific file, but it's the documented behaviour:
+// a hand-set Inode without Device matches the BPF wildcard slot.
+func (c *FSCompiler) getDevInode(fr *rules.FSRule, ctx context.Context) (uint32, uint64, error) {
 	if fr.Inode != 0 {
-		return fr.Inode, nil
+		return fr.Device, fr.Inode, nil
 	}
 
 	if fr.Path == "" {
-		return 0, fmt.Errorf("neither path nor inode is set")
+		return 0, 0, fmt.Errorf("neither path nor inode is set")
 	}
 
 	select {
 	case <-ctx.Done():
-		return 0, ctx.Err()
+		return 0, 0, ctx.Err()
 	default:
 	}
 
 	return c.inodeResolver(fr.Path)
 }
 
-// encodeKey produces an 8-byte key containing the inode number.
-func (c *FSCompiler) encodeKey(inode uint64) []byte {
+// encodeKey produces a 16-byte key containing (dev, _pad, inode) — layout
+// matches struct fs_key in bpf/headers/sentinel.h. Both fields are
+// stored in host byte order; the BPF program does a byte-for-byte hash
+// lookup against the same encoding.
+func (c *FSCompiler) encodeKey(dev uint32, inode uint64) []byte {
 	key := make([]byte, FSKeySize)
-	binary.LittleEndian.PutUint64(key[0:8], inode)
+	binary.NativeEndian.PutUint32(key[0:4], dev)
+	// [4:8] padding stays zero
+	binary.NativeEndian.PutUint64(key[8:16], inode)
 	return key
 }
 

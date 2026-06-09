@@ -13,8 +13,9 @@ import "fmt"
 type ProcessRule struct {
 	ID             string            `yaml:"id"`
 	ProcessType    RuleType          `yaml:"type"`   // TypeProcessExec, TypeProcessSetattr, TypeProcessCaps
-	Binary         string            `yaml:"binary"` // Path to binary, resolved to inode at compile time
-	Inode          uint64            `yaml:"inode"`  // Populated by compiler when Binary is provided
+	Binary         string            `yaml:"binary"` // Path to binary, resolved to (dev,inode) at compile time
+	Device         uint32            `yaml:"device"` // Populated by compiler from Binary; manual override possible
+	Inode          uint64            `yaml:"inode"`  // Populated by compiler from Binary; manual override possible
 	Capability     string            `yaml:"capability,omitempty"` // e.g., "cap_sys_admin" (only for TypeProcessCaps)
 	RuleAction     Action            `yaml:"action"`
 	Remediation    RemediationConfig `yaml:"remediation,omitempty"`
@@ -23,6 +24,11 @@ type ProcessRule struct {
 func (r *ProcessRule) RuleID() string       { return r.ID }
 func (r *ProcessRule) Type() RuleType       { return r.ProcessType }
 func (r *ProcessRule) Subsystem() Subsystem { return SubsystemProcess }
+
+// WatchedPath returns the binary path the compiler will stat() to
+// resolve the inode. See FSRule.WatchedPath for the broader rationale.
+// Capability rules (no binary) and hand-keyed Inode rules return "".
+func (r *ProcessRule) WatchedPath() string { return r.Binary }
 
 func (r *ProcessRule) Validate() error {
 	if r.ID == "" {

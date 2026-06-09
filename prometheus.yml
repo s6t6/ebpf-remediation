@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 2s # Fast scraping for live testing
+
+scrape_configs:
+  - job_name: 'sentinel-ebpfd'
+    static_configs:
+      # host.docker.internal routes traffic out of the container to your host machine
+      # where Sentinel is listening on 9090.
+      - targets: ['host.docker.internal:9090']

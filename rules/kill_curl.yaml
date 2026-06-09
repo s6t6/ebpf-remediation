@@ -1,0 +1,7 @@
+rules:
+  - id: auto-kill-curl
+    type: process_exec
+    binary: "/usr/bin/curl"
+    action: kill
+    remediation:
+      enabled: true

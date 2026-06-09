@@ -176,10 +176,11 @@ func (d *Daemon) Init(ctx context.Context) error {
 		d.health.SetSubsystemHealth(health)
 	}
 
-	// Step 3: Attempt to reclaim pinned programs from a previous instance
-	reclaimed, reclaimErrs := d.programManager.Reclaim(ctx)
-	_ = reclaimErrs // Log these but don't fail startup
-	_ = reclaimed   // Update health with reclaimed program count
+	// Note: program loading + reclaim is now owned by main.go (it has to
+	// happen BEFORE the ring buffer streamer can open the pinned maps).
+	// daemon.Init only performs feature detection and subsystem gating;
+	// by the time we get here, the ProgramManager already knows about
+	// every loaded + attached program.
 
 	return nil
 }

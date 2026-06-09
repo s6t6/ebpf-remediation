@@ -29,8 +29,8 @@ func TestConfigValidateMinimal(t *testing.T) {
 	if cfg.BPFObjectDir != "/opt/sentinel/bpf" {
 		t.Errorf("expected default BPFObjectDir, got %q", cfg.BPFObjectDir)
 	}
-	if cfg.MetricsAddr != ":9090" {
-		t.Errorf("expected default MetricsAddr, got %q", cfg.MetricsAddr)
+	if cfg.MetricsAddr != "127.0.0.1:9090" {
+		t.Errorf("expected default MetricsAddr loopback-only, got %q", cfg.MetricsAddr)
 	}
 	if cfg.GRPCAddr != ":50051" {
 		t.Errorf("expected default GRPCAddr, got %q", cfg.GRPCAddr)
@@ -331,18 +331,26 @@ func TestSubsystemHealthProgramDown(t *testing.T) {
 // ReconcileConfig validation edge case
 // ===========================================================================
 
-func TestReconcileConfigNegativeValues(t *testing.T) {
+// TestReconcileConfigNegativeValuesRejected asserts the post-fix contract:
+// explicit negatives are operator errors, not silent defaults. Zero/unset
+// fields still get defaults (covered separately).
+func TestReconcileConfigNegativeValuesRejected(t *testing.T) {
 	cfg := &manager.ReconcileConfig{
-		RuleDirectory:        "/test",
-		FullSyncInterval:     -1,
-		WatchDebounce:        -1,
-		MaxConsecutiveErrors: -1,
+		RuleDirectory:    "/test",
+		FullSyncInterval: -1,
 	}
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for negative FullSyncInterval")
+	}
+}
 
+// TestReconcileConfigZeroValuesDefaulted covers the still-OK path:
+// zero (unset) → default applied without error.
+func TestReconcileConfigZeroValuesDefaulted(t *testing.T) {
+	cfg := &manager.ReconcileConfig{RuleDirectory: "/test"}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("negative values should be replaced with defaults, got error: %v", err)
+		t.Fatalf("zero values should default cleanly, got: %v", err)
 	}
-
 	if cfg.FullSyncInterval != 30*time.Second {
 		t.Errorf("expected default FullSyncInterval, got %v", cfg.FullSyncInterval)
 	}

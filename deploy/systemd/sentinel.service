@@ -1,0 +1,48 @@
+[Unit]
+Description=Sentinel eBPF remediation daemon
+Documentation=https://github.com/s6t6/ebpf-remediation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ebpfd --config /etc/sentinel/config.yaml
+Restart=on-failure
+RestartSec=5s
+
+# eBPF programs need CAP_BPF and CAP_NET_ADMIN for XDP/TC; CAP_SYS_ADMIN
+# is required for LSM hooks on most kernels prior to 5.11.
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN CAP_PERFMON
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN CAP_PERFMON
+
+# Hardening — drop everything else.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/sys/fs/bpf /var/log
+PrivateTmp=true
+PrivateDevices=false
+ProtectKernelTunables=false
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+
+# Resource limits.
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+
+# Run as root — required for eBPF program loading on most kernels.
+User=root
+Group=root
+
+# Logs to journald with the configured log_level.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

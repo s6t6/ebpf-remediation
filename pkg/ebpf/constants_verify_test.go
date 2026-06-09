@@ -39,7 +39,9 @@ func TestFSKeySizes(t *testing.T) {
 		goConst  int
 		expected int
 	}{
-		{"FSKeySize", compiler.FSKeySize, 8},
+		// fs_key is (dev:u32, _pad:u32, inode:u64) = 16 bytes after the
+		// inode-uniqueness fix. See bpf/headers/sentinel.h fs_key.
+		{"FSKeySize", compiler.FSKeySize, 16},
 		{"FSValueSize", compiler.FSValueSize, 8},
 	}
 	for _, tt := range tests {
@@ -57,8 +59,10 @@ func TestProcessKeySizes(t *testing.T) {
 		goConst  int
 		expected int
 	}{
-		{"ProcExecKeySize", compiler.ProcExecKeySize, 8},
-		{"ProcSetattrKeySize", compiler.ProcSetattrKeySize, 8},
+		// (dev:u32, _pad:u32, inode:u64) = 16 bytes — same shape as fs_key
+		// after the inode-uniqueness fix.
+		{"ProcExecKeySize", compiler.ProcExecKeySize, 16},
+		{"ProcSetattrKeySize", compiler.ProcSetattrKeySize, 16},
 		{"ProcCapsKeySize", compiler.ProcCapsKeySize, 4},
 		{"ProcValueSize", compiler.ProcValueSize, 4},
 	}
