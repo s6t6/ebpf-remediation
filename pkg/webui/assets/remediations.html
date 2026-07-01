@@ -1,0 +1,24 @@
+<h2>Recent remediations</h2>
+{{if not .Items}}
+  <p class="muted">No remediation actions recorded yet.</p>
+{{else}}
+<table class="tbl">
+  <thead><tr><th>Time</th><th>Action</th><th>Source</th><th>Status</th><th>Detail</th></tr></thead>
+  <tbody>
+  {{range .Items}}
+    <tr>
+      <td class="ts">{{.When}}</td>
+      <td>{{.Action}}</td>
+      <td class="src">{{.Source}}</td>
+      <td>
+        {{if eq .Status "executed"}}<span class="ok">{{.Status}}</span>
+        {{else if eq .Status "error"}}<span class="bad">{{.Status}}</span>
+        {{else if eq .Status "dry-run"}}<span class="warn">{{.Status}}</span>
+        {{else}}<span class="muted">{{.Status}}</span>{{end}}
+      </td>
+      <td class="muted small">{{.Detail}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}

@@ -270,10 +270,11 @@ enforce_proc_action(struct proc_value *val, __u64 ino, __u16 cap,
         bpf_send_signal(SENTINEL_SIGKILL);
         return -EPERM;
 
-    default:
-        /* Unknown action — fail-open */
-        return 0;
-    }
+     default:
+         /* Unknown action — fail-closed, block on internal errors */
+         emit_proc_event(ino, cap, SENTINEL_PROC_ACTION_DENY, flags, hook, event_type);
+         return -EPERM;
+     }
 }
 
 /* ===================================================================
@@ -341,13 +342,18 @@ int BPF_PROG(sentinel_bprm_check, struct linux_binprm *bprm)
  *   1. Exact inode match
  *   2. Wildcard (inode=0) — global setattr policy
  *
- * LSM hook signature:
- *   int security_inode_setattr(struct dentry *dentry, struct iattr *attr)
+ * LSM hook signature (kernel 6.3+):
+ *   int security_inode_setattr(struct mnt_idmap *idmap,
+ *                              struct dentry *dentry, struct iattr *attr)
+ * The leading mnt_idmap arg was added in 6.3; omitting it shifts all
+ * arguments and makes dentry/attr point at the wrong objects.
  * =================================================================== */
 
+struct mnt_idmap; /* opaque — never dereferenced, only occupies arg slot */
+
 SEC("lsm/inode_setattr")
-int BPF_PROG(sentinel_proc_setattr, struct dentry *dentry,
-             struct iattr *attr)
+int BPF_PROG(sentinel_proc_setattr, struct mnt_idmap *idmap,
+             struct dentry *dentry, struct iattr *attr)
 {
     struct proc_setattr_key key = {};
     struct proc_value *val;
@@ -361,7 +367,7 @@ int BPF_PROG(sentinel_proc_setattr, struct dentry *dentry,
     ino = BPF_CORE_READ(dentry, d_inode, i_ino);
     if (ino == 0)
         return 0;
-    dev = BPF_CORE_READ(dentry, d_sb, s_dev);
+    dev = BPF_CORE_READ(dentry, d_inode, i_sb, s_dev);
 
     /* Check for SUID/SGID modification to select event type */
     ia_valid = BPF_CORE_READ(attr, ia_valid);

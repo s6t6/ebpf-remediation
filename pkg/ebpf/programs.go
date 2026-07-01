@@ -69,6 +69,12 @@ func DefaultPrograms(enabled []rules.Subsystem, iface, pinPrefix string) []Progr
 				{Name: "xdp_rate_limiter", ObjectPath: "xdp_bpfel.o", Hook: HookXDP,
 					AttachTo: iface, PinnedPath: filepath.Join(pinPrefix, "xdp_rate_limiter"),
 					TailCallIndex: 2, Subsystem: rules.SubsystemNetwork},
+				{Name: "xdp_portscan", ObjectPath: "xdp_bpfel.o", Hook: HookXDP,
+					AttachTo: iface, PinnedPath: filepath.Join(pinPrefix, "xdp_portscan"),
+					TailCallIndex: 3, Subsystem: rules.SubsystemNetwork},
+				{Name: "xdp_synflood", ObjectPath: "xdp_bpfel.o", Hook: HookXDP,
+					AttachTo: iface, PinnedPath: filepath.Join(pinPrefix, "xdp_synflood"),
+					TailCallIndex: 4, Subsystem: rules.SubsystemNetwork},
 			},
 		})
 

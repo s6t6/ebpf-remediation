@@ -1,0 +1,24 @@
+<h2>Pending confirmations {{if .Items}}<span class="pill warn">{{len .Items}}</span>{{end}}</h2>
+{{if not .Items}}
+  <p class="muted">Nothing awaiting confirmation.</p>
+{{else}}
+  <ul class="list">
+  {{range .Items}}
+    <li>
+      <div><b>{{.Action}}</b> <span class="src">{{.Source}}</span></div>
+      <div class="row">
+        <form hx-post="/control/confirm" hx-target="#toast" hx-swap="innerHTML" class="inline">
+          <input type="hidden" name="source" value="{{.Source}}">
+          <input type="hidden" name="action" value="{{.Action}}">
+          <button type="submit" class="warn">Confirm</button>
+        </form>
+        <form hx-post="/control/reject" hx-target="#toast" hx-swap="innerHTML" class="inline">
+          <input type="hidden" name="source" value="{{.Source}}">
+          <input type="hidden" name="action" value="{{.Action}}">
+          <button type="submit">Reject</button>
+        </form>
+      </div>
+    </li>
+  {{end}}
+  </ul>
+{{end}}

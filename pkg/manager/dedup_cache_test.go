@@ -97,16 +97,47 @@ func TestDedupCacheBoundedUnderFlood(t *testing.T) {
 }
 
 func TestDedupCacheNilSafe(t *testing.T) {
+	// The dedupCache intentionally tolerates nil receivers to allow tests
+	// that construct partial &defaultRemediator{} literals without having
+	// to initialize the cache. This test verifies the contract:
+	// nil receiver → all methods are safe no-ops that return zero values.
 	var d *dedupCache // nil
-	// All methods must be safe no-ops on nil receiver.
+	
+	// Test Set on nil: must return empty string (no eviction)
 	if got := d.Set("k", time.Now()); got != "" {
 		t.Errorf("Set on nil: got %q, want empty", got)
 	}
+	
+	// Test Get on nil: must return false (key not found)
 	if _, ok := d.Get("k", time.Now()); ok {
-		t.Error("Get on nil: should not find anything")
+		t.Error("Get on nil: should return false (key not found)")
 	}
-	d.GC(time.Now()) // must not panic
+	
+	// Test GC on nil: must not panic
+	d.GC(time.Now())
+	
+	// Test Len on nil: must return 0
 	if d.Len() != 0 {
 		t.Errorf("Len on nil: got %d, want 0", d.Len())
+	}
+	
+	// Verify that nil receiver produces the same results as an empty cache
+	empty := newDedupCache(8)
+	
+	// Empty cache Set returns no eviction
+	if got := empty.Set("k", time.Now()); got != "" {
+		t.Errorf("Set on empty: got %q, want empty", got)
+	}
+	// Reset to truly empty for comparison
+	empty = newDedupCache(8)
+	
+	// Empty cache Get returns false
+	if _, ok := empty.Get("k", time.Now()); ok {
+		t.Error("Get on empty: should return false")
+	}
+	
+	// Empty cache Len returns 0
+	if empty.Len() != 0 {
+		t.Errorf("Len on empty: got %d, want 0", empty.Len())
 	}
 }

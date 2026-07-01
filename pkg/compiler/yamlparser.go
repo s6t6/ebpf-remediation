@@ -41,10 +41,13 @@ type yamlRule struct {
 	Subsystem string `yaml:"subsystem"`
 
 	// Network fields
-	Prefix   string `yaml:"prefix,omitempty"`
-	Port     uint16 `yaml:"port,omitempty"`
-	Protocol string `yaml:"protocol,omitempty"`
+	Prefix    string         `yaml:"prefix,omitempty"`
+	Port      uint16         `yaml:"port,omitempty"`
+	Protocol  string         `yaml:"protocol,omitempty"`
+	TCPFlags  string         `yaml:"tcp_flags,omitempty"`
 	RateLimit *yamlRateLimit `yaml:"rate_limit,omitempty"`
+	PortScan  *yamlPortScan  `yaml:"port_scan,omitempty"`
+	SynFlood  *yamlSynFlood  `yaml:"syn_flood,omitempty"`
 
 	// Filesystem fields
 	Path  string `yaml:"path,omitempty"`
@@ -61,6 +64,14 @@ type yamlRule struct {
 type yamlRateLimit struct {
 	PacketsPerSecond uint32 `yaml:"packets_per_second"`
 	BurstSize        uint32 `yaml:"burst_size"`
+}
+
+type yamlPortScan struct {
+	MaxDistinctPorts uint32 `yaml:"max_distinct_ports"`
+}
+
+type yamlSynFlood struct {
+	MaxHalfOpen uint32 `yaml:"max_half_open"`
 }
 
 type yamlRemediation struct {
@@ -392,6 +403,16 @@ func convertNetworkRule(raw yamlRule, ruleType rules.RuleType, file string, inde
 		}
 	}
 
+	var portScan *rules.PortScanConfig
+	if raw.PortScan != nil {
+		portScan = &rules.PortScanConfig{MaxDistinctPorts: raw.PortScan.MaxDistinctPorts}
+	}
+
+	var synFlood *rules.SynFloodConfig
+	if raw.SynFlood != nil {
+		synFlood = &rules.SynFloodConfig{MaxHalfOpen: raw.SynFlood.MaxHalfOpen}
+	}
+
 	return &rules.NetworkRule{
 		ID:          raw.ID,
 		Direction:   ruleType,
@@ -399,7 +420,10 @@ func convertNetworkRule(raw yamlRule, ruleType rules.RuleType, file string, inde
 		Port:        raw.Port,
 		Protocol:    proto,
 		RuleAction:  rules.Action(raw.Action),
+		TCPFlags:    raw.TCPFlags,
 		RateLimit:   rateLimit,
+		PortScan:    portScan,
+		SynFlood:    synFlood,
 		Remediation: convertRemediation(raw.Remediation),
 	}, nil
 }

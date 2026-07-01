@@ -1,0 +1,21 @@
+# SYN flood detection demo rule.
+#
+# Detects a source sending TCP SYNs that go unanswered (half-open
+# connections exceeding max_half_open within the behavior window).
+# Targets the netns-host veth subnet — keeps blast radius inside the
+# test environment.
+rules:
+  - id: demo-syn-flood
+    type: network_ingress
+    direction: network_ingress
+    prefix: "10.99.0.0/24"
+    port: 8000
+    protocol: tcp
+    tcp_flags: syn
+    action: audit
+    syn_flood:
+      max_half_open: 50
+    remediation:
+      enabled: true
+      require_confirmation: false
+      dry_run: false

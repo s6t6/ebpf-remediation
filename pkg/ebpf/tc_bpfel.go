@@ -35,12 +35,13 @@ type tcNetKeyV6 struct {
 }
 
 type tcNetValue struct {
-	_         structs.HostLayout
-	Action    uint8
-	Flags     uint8
-	Pad       uint16
-	PpsLimit  uint32
-	BurstSize uint32
+	_            structs.HostLayout
+	Action       uint8
+	Flags        uint8
+	TcpFlags     uint8
+	TcpFlagsMask uint8
+	PpsLimit     uint32
+	BurstSize    uint32
 }
 
 // loadTc returns the embedded CollectionSpec for tc.

@@ -97,9 +97,9 @@ func (e *FeatureUnavailableError) Error() string {
 // Includes the action that was attempted so the circuit breaker can
 // decide whether to retry, escalate, or back off.
 type RemediationError struct {
-	RuleID        string
+	RuleID          string
 	AttemptedAction Action
-	Reason        string
+	Reason          string
 }
 
 func (e *RemediationError) Error() string {

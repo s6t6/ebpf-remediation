@@ -28,12 +28,13 @@ func TestDefaultProgramsNetworkOnly(t *testing.T) {
 	if len(sets) != 2 {
 		t.Fatalf("network subsystem → 2 sets (XDP + TC), got %d", len(sets))
 	}
-	// First set is XDP with 2 tail-call targets.
+	// First set is XDP with 4 tail-call targets:
+	// blocklist, rate_limiter, portscan, synflood.
 	if sets[0].Entry.Name != "xdp_root" {
 		t.Errorf("XDP entry: got %q", sets[0].Entry.Name)
 	}
-	if len(sets[0].TailCallTargets) != 2 {
-		t.Errorf("xdp tail-call targets: got %d, want 2", len(sets[0].TailCallTargets))
+	if len(sets[0].TailCallTargets) != 4 {
+		t.Errorf("xdp tail-call targets: got %d, want 4", len(sets[0].TailCallTargets))
 	}
 	// Second set is TC.
 	if sets[1].Entry.Name != "tc_egress" {

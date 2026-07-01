@@ -162,6 +162,34 @@ type RateLimitConfig struct {
 	BurstSize uint32
 }
 
+// PortScanConfig enables distinct-destination-port scan detection for the
+// rule's source prefix. A source touching more than MaxDistinctPorts distinct
+// ports within the detection window (1s) is flagged as scanning and the
+// source is auto-blocked. Counts TCP SYN and UDP connection-initiation
+// packets, so established-flow traffic never inflates the count.
+type PortScanConfig struct {
+	// MaxDistinctPorts is the per-source distinct-port threshold per window.
+	MaxDistinctPorts uint32
+}
+
+// SynFloodConfig enables correlated SYN-flood detection for the rule's source
+// prefix. Over each 1-second window the data plane counts, per source, the
+// TCP SYNs that opened a handshake versus the ACKs/RSTs that completed or
+// aborted one (matched by 4-tuple via conntrack). At the window boundary it
+// flags a source whose UNMATCHED SYNs (syns − completions) exceed MaxHalfOpen
+// — i.e. handshakes left dangling for a whole second.
+//
+// Judging at the window boundary (not instantaneously) is what eliminates
+// false positives: a legitimate burst of N concurrent connections briefly has
+// N handshakes in flight, but they all complete within the window (RTT << 1s),
+// so unmatched ≈ 0. Only a real flood — SYNs whose SYN-ACKs are never answered
+// — leaves unmatched high. This is the meaningful difference from a blind SYN
+// rate limiter, which would block the legitimate burst too.
+type SynFloodConfig struct {
+	// MaxHalfOpen is the per-source threshold of unmatched SYNs per window.
+	MaxHalfOpen uint32
+}
+
 // ---------------------------------------------------------------------------
 // Remediation metadata — embedded in rules to control automation.
 // ---------------------------------------------------------------------------

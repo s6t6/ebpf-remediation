@@ -145,6 +145,15 @@ const (
 	// it to ActionAlertOnly. Distinct from EventPacketBlocked so audit-mode
 	// rules don't trigger source auto-blocking.
 	EventAuditHit EventType = 0x0105
+	// EventSynFlood fires when a source exceeds the half-open-connection
+	// threshold: more TCP SYNs that never completed a handshake (no matching
+	// ACK) than configured. Correlated detection, so a legitimate burst of
+	// completed connections does NOT trigger it. Maps to ActionBlockSource.
+	EventSynFlood EventType = 0x0106
+	// EventDryRunDrop fires when a drop rule with dry-run set matches: the
+	// packet was passed (not dropped) and this reports what WOULD have been
+	// blocked. Alert-only — never auto-blocks the source.
+	EventDryRunDrop EventType = 0x0107
 )
 
 // Filesystem event types (0x02xx)
@@ -172,6 +181,8 @@ var eventTypeNames = map[EventType]string{
 	EventL7Anomaly:        "l7_anomaly",
 	EventConnTrackNew:     "conntrack_new",
 	EventAuditHit:         "audit_hit",
+	EventSynFlood:         "syn_flood",
+	EventDryRunDrop:       "dryrun_drop",
 	EventFileBlocked:      "file_blocked",
 	EventFileAudit:        "file_audit",
 	EventSUIDAttempt:      "suid_attempt",

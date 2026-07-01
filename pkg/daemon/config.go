@@ -43,6 +43,19 @@ type Config struct {
 	// it to other hosts.
 	MetricsAddr string `yaml:"metrics_addr"`
 
+	// WebUIAddr is the listen address for the management web dashboard.
+	// Default: "127.0.0.1:8080" (loopback-only). The dashboard exposes
+	// full control — editing rules, toggling dry-run, unblocking IPs — so
+	// it must NOT be bound to a public interface without an authenticating
+	// reverse proxy in front of it. Set to "" (via WebUIEnabled=false) to
+	// disable the dashboard entirely.
+	WebUIAddr string `yaml:"webui_addr"`
+
+	// WebUIEnabled controls whether the web dashboard is started at all.
+	// Default: true. Set to false for headless deployments that rely
+	// solely on Prometheus + the rule files.
+	WebUIEnabled *bool `yaml:"webui_enabled"`
+
 	// GRPCAddr is the address for the gRPC management API.
 	// Default: ":50051"
 	GRPCAddr string `yaml:"grpc_addr"`
@@ -64,6 +77,13 @@ type Config struct {
 	// ShutdownTimeout is how long to wait for graceful shutdown before
 	// force-killing goroutines. Default: 10s.
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
+
+	// RateWindow is the fixed window for the XDP per-prefix rate limiter.
+	// BehaviorWindow is the window for the port-scan and SYN-flood detectors;
+	// a longer window catches slow-and-low scans/floods. Both are seeded into
+	// the kernel's sentinel_config map at startup. Default: 1s each.
+	RateWindow     time.Duration `yaml:"rate_window"`
+	BehaviorWindow time.Duration `yaml:"behavior_window"`
 
 	// KeepPinsOnShutdown controls whether pinned programs survive daemon exit.
 	// true:  programs stay pinned (crash recovery on next start)
@@ -98,11 +118,27 @@ func (c *Config) Validate() error {
 	if c.GRPCAddr == "" {
 		c.GRPCAddr = ":50051"
 	}
+	if c.WebUIEnabled == nil {
+		enabled := true
+		c.WebUIEnabled = &enabled
+	}
+	if c.WebUIAddr == "" {
+		// Loopback-only by default for the same reason as MetricsAddr, but
+		// the stakes are higher: the dashboard can edit rules and toggle
+		// enforcement. Operators who expose it must front it with auth.
+		c.WebUIAddr = "127.0.0.1:8080"
+	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = 10 * time.Second
+	}
+	if c.RateWindow <= 0 {
+		c.RateWindow = time.Second
+	}
+	if c.BehaviorWindow <= 0 {
+		c.BehaviorWindow = time.Second
 	}
 
 	// Propagate rule directory into reconciler config
@@ -121,4 +157,10 @@ func (c *Config) Validate() error {
 // GRPCTLSEnabled returns true if all three TLS fields are populated.
 func (c *Config) GRPCTLSEnabled() bool {
 	return c.GRPCTLSCert != "" && c.GRPCTLSKey != "" && c.GRPCTLSCACert != ""
+}
+
+// WebUIIsEnabled reports whether the web dashboard should be started.
+// Defaults to true when unset. Safe to call before Validate.
+func (c *Config) WebUIIsEnabled() bool {
+	return c.WebUIEnabled == nil || *c.WebUIEnabled
 }

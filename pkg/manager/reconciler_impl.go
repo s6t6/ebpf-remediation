@@ -181,7 +181,18 @@ func (r *defaultReconciler) runFullSync(ctx context.Context) {
 
 // computeDrift parses rules, compiles to IR, snapshots maps, and computes
 // what's missing, stale, and modified. Does NOT apply any changes.
-func (r *defaultReconciler) computeDrift(ctx context.Context) (*DriftReport, map[string]rules.IR, error) {
+//
+// Returns the report and the exact set of IR entries that must be injected to
+// converge (the missing entries plus the value-changed entries). The inject
+// set is computed here, at (map, key) granularity, because this is the only
+// place that holds both desired and actual state. Earlier the convergence
+// step re-derived what to inject by matching report.Missing (a list of rule
+// IDs) back against the desired set and stopping at the first match per rule —
+// which silently dropped every entry after the first for any rule that expands
+// to multiple map entries (e.g. a rate-limited network rule seeds both
+// net_ingress_v4 and xdp_rate_state under one rule ID). The straggler stayed
+// perpetually missing.
+func (r *defaultReconciler) computeDrift(ctx context.Context) (*DriftReport, []rules.IR, error) {
 	parsed, _ := r.parser.Parse(ctx, r.cfg.RuleDirectory)
 
 	// Drop rules whose subsystem isn't enabled — otherwise the engine
@@ -244,14 +255,23 @@ func (r *defaultReconciler) computeDrift(ctx context.Context) (*DriftReport, map
 		additive[m] = true
 	}
 
-	// Desired vs actual.
+	// Desired vs actual. toInject collects the precise entries to write —
+	// one per drifted (map, key), never per rule ID — so a rule that expands
+	// to several map entries converges all of them in a single cycle.
+	var toInject []rules.IR
 	for k, dIR := range desired {
 		aIR, exists := actual[k]
 		switch {
 		case !exists:
+			// Absent from the kernel — inject it. This covers additive maps
+			// too: a missing xdp_rate_state seed SHOULD be written. Only an
+			// already-present additive entry is left alone (the default arm),
+			// which is what protects the kernel's live counter.
 			report.Missing = append(report.Missing, dIR.SourceRuleID)
+			toInject = append(toInject, dIR)
 		case !additive[dIR.MapName] && !bytes.Equal(dIR.Value, aIR.Value):
 			report.Modified = append(report.Modified, dIR.SourceRuleID)
+			toInject = append(toInject, dIR)
 		default:
 			report.Healthy = append(report.Healthy, dIR.SourceRuleID)
 		}
@@ -268,7 +288,7 @@ func (r *defaultReconciler) computeDrift(ctx context.Context) (*DriftReport, map
 		len(report.Stale) == 0 &&
 		len(report.Modified) == 0
 
-	return report, desired, nil
+	return report, toInject, nil
 }
 
 // doFullSync computes drift and applies corrections to converge.
@@ -276,7 +296,7 @@ func (r *defaultReconciler) computeDrift(ctx context.Context) (*DriftReport, map
 // here was the bug that let the daemon report "in sync" while no rules
 // ever reached the kernel.
 func (r *defaultReconciler) doFullSync(ctx context.Context) (*DriftReport, error) {
-	report, desired, err := r.computeDrift(ctx)
+	report, toInject, err := r.computeDrift(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -291,24 +311,10 @@ func (r *defaultReconciler) doFullSync(ctx context.Context) (*DriftReport, error
 			"stale", len(report.Stale),
 		)
 
-		// Inject missing and modified entries.
-		var toInject []rules.IR
-		for _, id := range report.Missing {
-			for _, ir := range desired {
-				if ir.SourceRuleID == id {
-					toInject = append(toInject, ir)
-					break
-				}
-			}
-		}
-		for _, id := range report.Modified {
-			for _, ir := range desired {
-				if ir.SourceRuleID == id {
-					toInject = append(toInject, ir)
-					break
-				}
-			}
-		}
+		// toInject is the exact set of drifted (map, key) entries computed
+		// during drift detection — missing entries plus value-changed
+		// non-additive entries. No per-rule-ID lookup here, so multi-entry
+		// rules converge fully in one cycle.
 		if len(toInject) > 0 {
 			if err := r.injector.ApplyAtomic(ctx, toInject); err != nil {
 				r.mu.Lock()

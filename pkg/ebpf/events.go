@@ -18,15 +18,15 @@ import (
 // millions of network events per second must NOT prevent filesystem
 // integrity alerts from being delivered.
 //
-//   Ring buffers:
-//     /sys/fs/bpf/sentinel/rb_network     ← network events
-//     /sys/fs/bpf/sentinel/rb_filesystem   ← filesystem events
-//     /sys/fs/bpf/sentinel/rb_process      ← process events
+//	Ring buffers:
+//	  /sys/fs/bpf/sentinel/rb_network     ← network events
+//	  /sys/fs/bpf/sentinel/rb_filesystem   ← filesystem events
+//	  /sys/fs/bpf/sentinel/rb_process      ← process events
 //
-//   Drop counters (PERCPU_ARRAY, one per subsystem):
-//     /sys/fs/bpf/sentinel/drops_network
-//     /sys/fs/bpf/sentinel/drops_filesystem
-//     /sys/fs/bpf/sentinel/drops_process
+//	Drop counters (PERCPU_ARRAY, one per subsystem):
+//	  /sys/fs/bpf/sentinel/drops_network
+//	  /sys/fs/bpf/sentinel/drops_filesystem
+//	  /sys/fs/bpf/sentinel/drops_process
 //
 // When a ring buffer is full, the kernel-side eBPF program increments
 // the corresponding drop counter and discards the event. This is

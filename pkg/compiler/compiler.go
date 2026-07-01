@@ -82,14 +82,17 @@ func PolicyMapNames() []string {
 		// PolicyMaps so missing/stale detection works; the value-compare
 		// in computeDrift is skipped per-map.
 		MapXDPRateState,
+		// net_behavior_config holds the port-scan / SYN-flood thresholds
+		// seeded from rules; value-compared so threshold edits converge.
+		MapNetBehaviorConfig,
 	}
 }
 
 // Engine orchestrates the full rule→IR pipeline:
-//   1. Validate each rule (calls rule.Validate())
-//   2. Route to the correct RuleCompiler (via CanCompile)
-//   3. Compile to IR (via Compile)
-//   4. Collect all IRs and all errors
+//  1. Validate each rule (calls rule.Validate())
+//  2. Route to the correct RuleCompiler (via CanCompile)
+//  3. Compile to IR (via Compile)
+//  4. Collect all IRs and all errors
 //
 // The current implementation is a 1:1 mapper — each rule produces IR
 // independently. The interface is designed so a future "smart engine" can:

@@ -1,0 +1,32 @@
+<div class="rules-head">
+  <h2>Rules</h2>
+  <button class="primary mini" hx-get="/rules/form" hx-target="#editor" hx-swap="innerHTML">+ New rule</button>
+</div>
+{{if .Err}}<p class="bad small">{{.Err}}</p>{{end}}
+{{if not .Items}}
+  <p class="muted">No rules yet. Click <b>+ New rule</b> to create one.</p>
+{{else}}
+  <table class="tbl rules-tbl">
+    <thead><tr><th>ID</th><th>Type</th><th>Action</th><th>Target</th><th></th></tr></thead>
+    <tbody>
+    {{range .Items}}
+      <tr>
+        <td>{{if .Invalid}}<span class="bad" title="{{.Err}}">⚠ {{.File}}</span>{{else}}<b>{{.ID}}</b>{{end}}</td>
+        <td>{{if not .Invalid}}<span class="tag tag-{{.Subsystem}}">{{.Type}}</span>{{end}}</td>
+        <td>{{.Action}}</td>
+        <td class="muted small">{{.Summary}}</td>
+        <td class="row-actions">
+          {{if not .Invalid}}
+          <button class="mini" hx-get="/rules/form?file={{.File}}&id={{.ID}}"
+                  hx-target="#editor" hx-swap="innerHTML">Edit</button>
+          <button class="mini bad"
+                  hx-post="/rules/delete" hx-vals='{"file":"{{.File}}","id":"{{.ID}}"}'
+                  hx-confirm="Delete rule {{.ID}}?"
+                  hx-target="#editor" hx-swap="innerHTML">Delete</button>
+          {{end}}
+        </td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+{{end}}

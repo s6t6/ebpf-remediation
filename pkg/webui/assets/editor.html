@@ -1,0 +1,19 @@
+<h2>Rule editor</h2>
+{{if .Err}}
+  <p class="bad">{{.Err}}</p>
+  <button hx-get="/fragments/rules" hx-target="#rules" hx-swap="innerHTML" class="mini">back to list</button>
+{{else}}
+  <p><span class="muted">editing</span> <b>{{.File}}</b></p>
+  <form hx-post="/rules/save" hx-target="#toast" hx-swap="innerHTML">
+    <input type="hidden" name="file" value="{{.File}}">
+    <textarea name="content" spellcheck="false" rows="16">{{.Content}}</textarea>
+    <div class="row">
+      <button type="submit">Validate &amp; save</button>
+      <button type="submit" class="bad"
+              hx-post="/rules/delete" hx-confirm="Delete {{.File}}? This cannot be undone."
+              hx-target="#toast" hx-swap="innerHTML">Delete file</button>
+    </div>
+  </form>
+  <p class="muted small">Saving validates the YAML first; an invalid edit is rejected and the
+     existing file is left untouched. A successful save triggers an immediate reconcile.</p>
+{{end}}

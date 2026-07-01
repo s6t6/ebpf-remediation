@@ -77,8 +77,8 @@ type fsnotifyPathWatcher struct {
 	watcher *fsnotify.Watcher
 	out     chan struct{}
 
-	mu        sync.Mutex
-	watchDirs map[string]int   // directory → refcount (how many watched files in it)
+	mu         sync.Mutex
+	watchDirs  map[string]int  // directory → refcount (how many watched files in it)
 	watchPaths map[string]bool // canonical absolute path → tracked
 
 	debounce time.Duration

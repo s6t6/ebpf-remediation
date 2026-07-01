@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/s6t6/ebpf-remediation/pkg/ebpf"
@@ -26,6 +27,13 @@ type defaultRemediator struct {
 	// protectedNets is the parsed form of cfg.ProtectedSources. Pre-parsed
 	// at construction so the hot path doesn't re-parse on every event.
 	protectedNets []netip.Prefix
+
+	// dryRun is the runtime-mutable global dry-run flag. Seeded from
+	// cfg.DryRunMode at construction. Stored as an atomic so the web UI
+	// (or any control surface) can toggle it without contending on r.mu,
+	// which is held for the duration of evaluate() — including the map
+	// writes in executeAction. evaluate reads it via dryRunEnabled().
+	dryRun atomic.Bool
 
 	// circuit breaker
 	cbState         string // "closed" or "open"
@@ -77,7 +85,7 @@ func NewRemediator(
 		}
 		protectedNets = append(protectedNets, p)
 	}
-	return &defaultRemediator{
+	r := &defaultRemediator{
 		cfg:           cfg,
 		streamer:      streamer,
 		injector:      injector,
@@ -90,7 +98,23 @@ func NewRemediator(
 		maxResults:    1000,
 		stopCh:        make(chan struct{}),
 		doneCh:        make(chan struct{}),
-	}, nil
+	}
+	r.dryRun.Store(cfg.DryRunMode)
+	return r, nil
+}
+
+// SetDryRun toggles global dry-run mode at runtime. When enabled, the
+// remediator computes and records actions but never executes them. Safe to
+// call concurrently with event processing. Exposed for control surfaces
+// (e.g., the web UI); not part of the Remediator interface so mocks in
+// tests don't have to implement it.
+func (r *defaultRemediator) SetDryRun(enabled bool) {
+	r.dryRun.Store(enabled)
+}
+
+// DryRunMode reports whether global dry-run is currently active.
+func (r *defaultRemediator) DryRunMode() bool {
+	return r.dryRun.Load()
 }
 
 // isProtectedSource returns true if source (parsed as a netip.Addr) falls
@@ -248,8 +272,9 @@ func (r *defaultRemediator) evaluate(ctx context.Context, evt ebpf.Event) Remedi
 		}
 	}
 
-	// 4. Global dry-run?
-	if r.cfg.DryRunMode {
+	// 4. Global dry-run? Read the runtime-mutable flag, not cfg, so a live
+	// toggle from a control surface takes effect immediately.
+	if r.dryRun.Load() {
 		result.DryRun = true
 		result.Duration = time.Since(start)
 		return result
@@ -394,12 +419,16 @@ func (r *defaultRemediator) executeAction(ctx context.Context, evt RemediationEv
 // to a non-functional userspace executor (see executeAction).
 func (r *defaultRemediator) classifyEvent(evt ebpf.Event) RemediationAction {
 	switch evt.Type {
-	case ebpf.EventPacketBlocked, ebpf.EventRateLimitHit, ebpf.EventPortScanDetected:
+	case ebpf.EventPacketBlocked, ebpf.EventRateLimitHit, ebpf.EventPortScanDetected, ebpf.EventSynFlood:
 		return ActionBlockSource
 	case ebpf.EventAuditHit:
 		// Audit hits are observe-only by operator intent. They MUST NOT
 		// be turned into a blocklist write — that would silently convert
 		// `action: audit` into `action: drop-and-block-source`.
+		return ActionAlertOnly
+	case ebpf.EventDryRunDrop:
+		// Dry-run drops report what WOULD be blocked. Auto-blocking the
+		// source would defeat the point of dry-run (test before enforce).
 		return ActionAlertOnly
 	case ebpf.EventL7Anomaly:
 		return ActionAlertOnly

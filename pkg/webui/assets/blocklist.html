@@ -1,0 +1,17 @@
+<h2>Runtime blocklist {{if .Items}}<span class="pill">{{len .Items}}</span>{{end}}</h2>
+{{if .Err}}<p class="bad small">{{.Err}}</p>{{end}}
+{{if not .Items}}
+  <p class="muted">No sources currently blocked.</p>
+{{else}}
+  <ul class="list">
+  {{range .Items}}
+    <li>
+      <span class="src">{{.}}</span>
+      <form hx-post="/control/unblock" hx-target="#toast" hx-swap="innerHTML" class="inline">
+        <input type="hidden" name="ip" value="{{.}}">
+        <button type="submit" class="mini">unblock</button>
+      </form>
+    </li>
+  {{end}}
+  </ul>
+{{end}}

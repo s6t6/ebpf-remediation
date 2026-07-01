@@ -104,7 +104,7 @@ func TestGroupIRsByMapPreservesEntryData(t *testing.T) {
 }
 
 func TestGroupIRsByMapDeterministicOrder(t *testing.T) {
-	// Run multiple times to verify sort stability
+	// Test 1: Verify deterministic (consistent) ordering across multiple runs
 	for attempt := 0; attempt < 10; attempt++ {
 		irs := []rules.IR{
 			{MapName: "zebra", Key: []byte{1}, Value: []byte{1}},
@@ -126,6 +126,53 @@ func TestGroupIRsByMapDeterministicOrder(t *testing.T) {
 		if batches[2].MapName != "zebra" {
 			t.Fatalf("attempt %d: expected third batch %q, got %q", attempt, "zebra", batches[2].MapName)
 		}
+	}
+
+	// Test 2: Verify sorting correctness with more diverse map names
+	// This ensures the sorting algorithm is actually lexicographic, not just
+	// handling 3 specific names.
+	irs2 := []rules.IR{
+		{MapName: "xray", Key: []byte{1}, Value: []byte{1}},
+		{MapName: "apple", Key: []byte{2}, Value: []byte{2}},
+		{MapName: "apple_extended", Key: []byte{3}, Value: []byte{3}},
+		{MapName: "banana", Key: []byte{4}, Value: []byte{4}},
+		{MapName: "zebra_striped", Key: []byte{5}, Value: []byte{5}},
+		{MapName: "aardvark", Key: []byte{6}, Value: []byte{6}},
+	}
+
+	batches2 := GroupIRsByMap(irs2)
+	expectedOrder := []string{"aardvark", "apple", "apple_extended", "banana", "xray", "zebra_striped"}
+
+	if len(batches2) != len(expectedOrder) {
+		t.Fatalf("expected %d batches, got %d", len(expectedOrder), len(batches2))
+	}
+
+	for i, expected := range expectedOrder {
+		if batches2[i].MapName != expected {
+			t.Errorf("batch[%d]: expected %q, got %q", i, expected, batches2[i].MapName)
+		}
+	}
+
+	// Test 3: Verify that entries are preserved within each batch
+	// (entries with same map name stay grouped, even if entries differ)
+	irs3 := []rules.IR{
+		{MapName: "config", Key: []byte{1}, Value: []byte{1}},
+		{MapName: "config", Key: []byte{2}, Value: []byte{2}},
+		{MapName: "blocklist", Key: []byte{3}, Value: []byte{3}},
+	}
+
+	batches3 := GroupIRsByMap(irs3)
+
+	// First batch should be "blocklist" (alphabetically first)
+	if batches3[0].MapName != "blocklist" || len(batches3[0].Entries) != 1 {
+		t.Errorf("first batch should be blocklist with 1 entry, got %s with %d entries",
+			batches3[0].MapName, len(batches3[0].Entries))
+	}
+
+	// Second batch should be "config" (alphabetically second)
+	if batches3[1].MapName != "config" || len(batches3[1].Entries) != 2 {
+		t.Errorf("second batch should be config with 2 entries, got %s with %d entries",
+			batches3[1].MapName, len(batches3[1].Entries))
 	}
 }
 

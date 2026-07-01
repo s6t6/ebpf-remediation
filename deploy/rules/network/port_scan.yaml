@@ -1,0 +1,19 @@
+# Port scan detection demo rule.
+#
+# Flags a source that hits more than max_distinct_ports distinct TCP
+# destination ports within the behavior window. Targets the netns-host
+# veth subnet.
+rules:
+  - id: demo-port-scan
+    type: network_ingress
+    direction: network_ingress
+    prefix: "10.99.0.0/24"
+    port: 0
+    protocol: tcp
+    action: audit
+    port_scan:
+      max_distinct_ports: 20
+    remediation:
+      enabled: true
+      require_confirmation: false
+      dry_run: false

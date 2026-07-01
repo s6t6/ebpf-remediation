@@ -1,0 +1,21 @@
+# Multi-IP /24 aggregate rate-limit demo rule.
+#
+# Limits the AGGREGATE packet rate from the entire 10.99.0.0/24
+# subnet.  Even if no single source IP exceeds the per-/32 rate limit,
+# the combined flood from many distinct source IPs in this block will
+# hit this /24 limit and trigger enforcement at XDP.
+rules:
+  - id: demo-multi-ip
+    type: network_ingress
+    direction: network_ingress
+    prefix: "10.99.0.0/24"
+    port: 8000
+    protocol: tcp
+    action: audit
+    rate_limit:
+      packets_per_second: 1000
+      burst_size: 200
+    remediation:
+      enabled: true
+      require_confirmation: false
+      dry_run: false

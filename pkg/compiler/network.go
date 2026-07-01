@@ -43,6 +43,13 @@ const (
 	ActionCodeAudit uint8 = 3
 )
 
+// net_value.flags bits — mirror SENTINEL_FLAG_* in bpf/headers/sentinel.h
+// and the FS/Proc flag layout. The XDP pipeline reads NetFlagDryRun.
+const (
+	NetFlagRemediationEnabled uint8 = 1 << 0
+	NetFlagDryRun             uint8 = 1 << 1
+)
+
 // ---------------------------------------------------------------------------
 // Protocol codes — match IPPROTO_* constants from the kernel.
 // ---------------------------------------------------------------------------
@@ -85,13 +92,25 @@ const (
 	//
 	// C struct:
 	//   struct net_value {
-	//       __u8  action;      // [0]    1=drop, 2=allow, 3=audit
-	//       __u8  flags;       // [1]    reserved for future use
-	//       __u16 _pad;        // [2:4]  alignment padding
-	//       __u32 pps_limit;   // [4:8]  host byte order, 0 = no limit
-	//       __u32 burst_size;  // [8:12] host byte order
+	//       __u8  action;          // [0]    1=drop, 2=allow, 3=audit
+	//       __u8  flags;           // [1]    SENTINEL_FLAG_* (dry-run, remed.)
+	//       __u8  tcp_flags;       // [2]    required TCP flag bits
+	//       __u8  tcp_flags_mask;  // [3]    flag mask; 0 = no flag filter
+	//       __u32 pps_limit;       // [4:8]  host byte order, 0 = no limit
+	//       __u32 burst_size;      // [8:12] host byte order
 	//   };
 	NetValueSize = 12
+
+	// MapNetBehaviorConfig holds per-source-prefix thresholds for the
+	// behavioral detectors (port scan, SYN flood). Keyed by net_key_v4 with
+	// protocol=any, port=0 (the BPF detectors look it up with the same
+	// /32→/0 prefix cascade). Matches struct net_behavior_cfg in
+	// bpf/xdp_pipeline.c.
+	MapNetBehaviorConfig = "net_behavior_config"
+
+	// NetBehaviorCfgSize is the byte size of a net_behavior_cfg value:
+	//   struct net_behavior_cfg { __u32 scan_max_ports; __u32 synflood_max_open; }
+	NetBehaviorCfgSize = 8
 )
 
 // ---------------------------------------------------------------------------
@@ -164,7 +183,12 @@ func (c *NetworkCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules
 		}
 	}
 
-	value, err := c.encodeValue(nr.RuleAction, nr.RateLimit)
+	flagMatch, ok := rules.ResolveTCPFlags(nr.TCPFlags)
+	if !ok {
+		return nil, &rules.CompileError{RuleID: nr.ID, Reason: fmt.Sprintf("unknown tcp_flags %q", nr.TCPFlags)}
+	}
+
+	value, err := c.encodeValue(nr.RuleAction, nr.RateLimit, nr.Remediation, flagMatch)
 	if err != nil {
 		return nil, &rules.CompileError{
 			RuleID: nr.ID,
@@ -197,6 +221,31 @@ func (c *NetworkCompiler) Compile(ctx context.Context, rule rules.Rule) ([]rules
 			MapName:      MapXDPRateState,
 			Key:          rateKey,
 			Value:        make([]byte, XDPRateStateValueSize), // zero state — kernel populates
+			SourceRuleID: nr.ID,
+		})
+	}
+
+	// Seed behavioral-detection thresholds (port scan / SYN flood) for the
+	// rule's source prefix. Keyed by net_key_v4 with protocol=any, port=0 so
+	// the BPF detectors' /32→/0 cascade finds it for any packet from the
+	// prefix. Ingress IPv4 only (the detector stages are v4-only).
+	if (nr.PortScan != nil || nr.SynFlood != nil) &&
+		nr.Direction == rules.TypeNetworkIngress && c.isV4(masked.Addr()) {
+		cfgKey, err := c.encodeKey(masked, rules.ProtoAny, 0)
+		if err != nil {
+			return nil, &rules.CompileError{RuleID: nr.ID, Reason: fmt.Sprintf("behavior key: %v", err)}
+		}
+		val := make([]byte, NetBehaviorCfgSize)
+		if nr.PortScan != nil {
+			binary.NativeEndian.PutUint32(val[0:4], nr.PortScan.MaxDistinctPorts)
+		}
+		if nr.SynFlood != nil {
+			binary.NativeEndian.PutUint32(val[4:8], nr.SynFlood.MaxHalfOpen)
+		}
+		out = append(out, rules.IR{
+			MapName:      MapNetBehaviorConfig,
+			Key:          cfgKey,
+			Value:        val,
 			SourceRuleID: nr.ID,
 		})
 	}
@@ -283,9 +332,9 @@ func (c *NetworkCompiler) encodeKey(prefix netip.Prefix, proto rules.Protocol, p
 func (c *NetworkCompiler) encodeKeyV4(addr netip.Addr, prefixLen int, proto uint8, port uint16) []byte {
 	key := make([]byte, NetKeyV4Size)
 	a4 := addr.As4()
-	copy(key[0:4], a4[:])        // [0:4]  addr in network byte order
-	key[4] = uint8(prefixLen)    // [4]    prefix length
-	key[5] = proto               // [5]    IPPROTO_*
+	copy(key[0:4], a4[:])                      // [0:4]  addr in network byte order
+	key[4] = uint8(prefixLen)                  // [4]    prefix length
+	key[5] = proto                             // [5]    IPPROTO_*
 	binary.BigEndian.PutUint16(key[6:8], port) // [6:8] port in network byte order
 	return key
 }
@@ -294,9 +343,9 @@ func (c *NetworkCompiler) encodeKeyV4(addr netip.Addr, prefixLen int, proto uint
 func (c *NetworkCompiler) encodeKeyV6(addr netip.Addr, prefixLen int, proto uint8, port uint16) []byte {
 	key := make([]byte, NetKeyV6Size)
 	a16 := addr.As16()
-	copy(key[0:16], a16[:])       // [0:16]  addr in network byte order
-	key[16] = uint8(prefixLen)    // [16]    prefix length
-	key[17] = proto               // [17]    IPPROTO_*
+	copy(key[0:16], a16[:])                      // [0:16]  addr in network byte order
+	key[16] = uint8(prefixLen)                   // [16]    prefix length
+	key[17] = proto                              // [17]    IPPROTO_*
 	binary.BigEndian.PutUint16(key[18:20], port) // [18:20] port in network byte order
 	return key
 }
@@ -306,7 +355,7 @@ func (c *NetworkCompiler) encodeKeyV6(addr netip.Addr, prefixLen int, proto uint
 // ---------------------------------------------------------------------------
 
 // encodeValue produces a 12-byte value for network policy entries.
-func (c *NetworkCompiler) encodeValue(action rules.Action, rateLimit *rules.RateLimitConfig) ([]byte, error) {
+func (c *NetworkCompiler) encodeValue(action rules.Action, rateLimit *rules.RateLimitConfig, remediation rules.RemediationConfig, tcpFlags rules.TCPFlagMatch) ([]byte, error) {
 	actionCode, err := EncodeNetworkAction(action)
 	if err != nil {
 		return nil, err
@@ -314,15 +363,31 @@ func (c *NetworkCompiler) encodeValue(action rules.Action, rateLimit *rules.Rate
 
 	val := make([]byte, NetValueSize)
 	val[0] = actionCode // [0] action code
-	// val[1] = 0       // [1] flags (reserved)
-	// val[2:4] = 0     // [2:4] padding
+	val[1] = encodeNetFlags(remediation)
+	val[2] = tcpFlags.Required // [2] required TCP flag bits
+	val[3] = tcpFlags.Mask     // [3] flag mask; 0 = no filter
 
 	if rateLimit != nil {
 		binary.NativeEndian.PutUint32(val[4:8], rateLimit.PacketsPerSecond) // [4:8] host byte order
-		binary.NativeEndian.PutUint32(val[8:12], rateLimit.BurstSize)      // [8:12] host byte order
+		binary.NativeEndian.PutUint32(val[8:12], rateLimit.BurstSize)       // [8:12] host byte order
 	}
 
 	return val, nil
+}
+
+// encodeNetFlags packs a rule's remediation config into the net_value.flags
+// byte, mirroring the filesystem/process flag layout. The XDP pipeline reads
+// the dry-run bit: a drop rule with dry-run set passes the packet and emits
+// EVENT_DRYRUN_DROP instead of dropping.
+func encodeNetFlags(remediation rules.RemediationConfig) uint8 {
+	var flags uint8
+	if remediation.Enabled {
+		flags |= NetFlagRemediationEnabled
+	}
+	if remediation.DryRun {
+		flags |= NetFlagDryRun
+	}
+	return flags
 }
 
 // ---------------------------------------------------------------------------

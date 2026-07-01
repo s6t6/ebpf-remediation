@@ -1,17 +1,21 @@
 /* bpf/xdp_pipeline.c
  *
- * XDP ingress pipeline — three-stage tail-call chain:
+ * XDP ingress pipeline — five-stage tail-call chain:
  *
- *   Stage 0: xdp_root         — parse packet, extract 5-tuple, tail-call →
+ *   Stage 0: xdp_root         — parse packet, extract 5-tuple + TCP flags →
  *   Stage 1: xdp_blocklist    — LPM-style policy lookup, drop/allow/audit →
- *   Stage 2: xdp_rate_limiter — per-source-IP fixed-window rate check
+ *   Stage 3: xdp_portscan     — distinct-dst-port-per-source scan detector →
+ *   Stage 4: xdp_synflood     — SYN/ACK-correlated half-open flood detector →
+ *   Stage 2: xdp_rate_limiter — generic per-prefix fixed-window rate check
  *
- * Tail call indices in xdp_progs PROG_ARRAY:
+ * Tail call indices in xdp_progs PROG_ARRAY (chain order != index order):
  *   0 = xdp_root        (also the XDP entry point attached to the NIC)
  *   1 = xdp_blocklist
- *   2 = xdp_rate_limiter
+ *   2 = xdp_rate_limiter (terminal)
+ *   3 = xdp_portscan
+ *   4 = xdp_synflood
  *
- * Tail call budget: 3 of 33 kernel max.
+ * Tail call budget: 5 of 33 kernel max.
  */
 
 #include <linux/bpf.h>
@@ -37,7 +41,9 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 #define STAGE_ROOT          0
 #define STAGE_BLOCKLIST     1
 #define STAGE_RATE_LIMITER  2
-#define STAGE_COUNT         3
+#define STAGE_PORTSCAN      3
+#define STAGE_SYNFLOOD      4
+#define STAGE_COUNT         5
 
 /* ===================================================================
  * Map: net_ingress_v4 — IPv4 ingress policy (inner map of HASH_OF_MAPS)
@@ -186,6 +192,136 @@ struct {
 } net_runtime_blocklist SEC(".maps");
 
 /* ===================================================================
+ * Behavioral-detection maps (port scan + SYN flood)
+ *
+ * These power the two stateful ingress detectors. All are pinned so
+ * the reconciler/remediator (userspace) can seed config and read state.
+ *
+ *  net_behavior_config — per-source-prefix thresholds, seeded by the Go
+ *      NetworkCompiler from a rule's port_scan / syn_flood block. Looked
+ *      up with the same /32→/0 prefix cascade as the policy map. A zero
+ *      threshold means "detector disabled for this source".
+ *
+ *  net_scan_state  — per source: distinct destination ports seen in the
+ *      current window. net_scan_seen records which (src,port) pairs have
+ *      already been counted this window (so re-hits don't inflate it).
+ *
+ *  net_conntrack   — half-open TCP handshakes keyed by 4-tuple. A SYN
+ *      creates an entry (state SYN_SENT); the client's completing ACK
+ *      flips it to ESTABLISHED. This is what lets the SYN-flood detector
+ *      correlate SYNs with ACKs instead of blindly rate-limiting SYNs.
+ *
+ *  net_synflood_state — per source: net unmatched SYNs (half-open count)
+ *      in the current window. A legitimate burst completes its handshakes
+ *      so this stays near zero; a SYN flood leaves it climbing.
+ * =================================================================== */
+
+/* behavior thresholds (host byte order). 0 = detector off for this prefix. */
+struct net_behavior_cfg {
+    __u32 scan_max_ports;    /* distinct dst ports/window before scan alert */
+    __u32 synflood_max_open; /* half-open conns/window before flood alert   */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct net_key_v4);
+    __type(value, struct net_behavior_cfg);
+    __uint(max_entries, SENTINEL_MAX_NET_V4_ENTRIES);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_behavior_config SEC(".maps");
+
+struct scan_state {
+    __u64 window_start;
+    __u32 distinct_ports;
+    __u32 _pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __be32);              /* source IPv4 */
+    __type(value, struct scan_state);
+    __uint(max_entries, 65536);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_scan_state SEC(".maps");
+
+struct scan_seen_key {
+    __be32 src;
+    __be16 dport;
+    __u16  _pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct scan_seen_key);
+    __type(value, __u64);             /* window_start this (src,port) counted in */
+    __uint(max_entries, 262144);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_scan_seen SEC(".maps");
+
+#define CT_STATE_SYN  1   /* half-open: SYN seen, no completing ACK yet */
+#define CT_STATE_EST  2   /* handshake completed                        */
+
+struct ct_key {
+    __be32 saddr;
+    __be32 daddr;
+    __be16 sport;
+    __be16 dport;
+};
+
+struct ct_val {
+    __u64 ts;
+    __u8  state;
+    __u8  _pad[7];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct ct_key);
+    __type(value, struct ct_val);
+    __uint(max_entries, 1048576);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_conntrack SEC(".maps");
+
+struct synflood_state {
+    __u64 window_start;
+    __u32 syns;            /* fresh SYNs seen this window                     */
+    __u32 completions;     /* SYNs that completed (ACK) or aborted (RST)      */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __be32);              /* source IPv4 */
+    __type(value, struct synflood_state);
+    __uint(max_entries, 65536);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} net_synflood_state SEC(".maps");
+
+/* ===================================================================
+ * Map: sentinel_config — global runtime tunables (1 entry).
+ *
+ * Seeded by the daemon at startup from daemon.Config. The kernel reads
+ * the detection-window durations from here so they're configurable
+ * without recompiling the BPF. A zero (unseeded) value falls back to the
+ * 1-second default, so behaviour is never worse than the old hardcoded
+ * constant before userspace seeds the map.
+ *
+ * Go cross-ref: cmd/manager/main.go seeds key 0; pkg/daemon Config.
+ * =================================================================== */
+
+struct sentinel_cfg {
+    __u64 rate_window_ns;      /* rate-limiter fixed window               */
+    __u64 behavior_window_ns;  /* port-scan / SYN-flood detection window  */
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, struct sentinel_cfg);
+    __uint(max_entries, 1);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+} sentinel_config SEC(".maps");
+
+/* ===================================================================
  * Map: xdp_progs — tail call program array
  *
  * PROG_ARRAY used to chain the three XDP pipeline stages.
@@ -215,23 +351,35 @@ struct {
  * Layout:
  *   [0:4]   src_addr4    — source IPv4 (0 if v6)
  *   [4:20]  src_addr6    — source IPv6 (zeroed if v4)
- *   [20:22] dst_port     — destination port, host byte order
- *   [22]    protocol     — IPPROTO_*
- *   [23]    is_v6        — 0 = IPv4, 1 = IPv6
+ *   [20:24] dst_addr4    — destination IPv4 (0 if v6); for conntrack 4-tuple
+ *   [24:26] src_port     — source port, network byte order
+ *   [26:28] dst_port     — destination port, network byte order
+ *   [28]    protocol     — IPPROTO_*
+ *   [29]    is_v6        — 0 = IPv4, 1 = IPv6
+ *   [30]    tcp_flags    — TCP flag byte (FIN..URG); 0 for non-TCP
+ *   [31]    _pad         — alignment to 4 bytes
  *
- * Total: 24 bytes
+ * Total: 32 bytes. This is purely kernel-internal (passed between
+ * tail-call stages via the XDP metadata area), never read by
+ * userspace, so its size does not affect any Go struct or map.
+ * src_port + dst_addr4 were added for the SYN-flood detector's
+ * 4-tuple conntrack key.
  * =================================================================== */
 
 struct xdp_meta {
     __be32 src_addr4;              /* [0:4]   0 if IPv6              */
     __u8   src_addr6[16];          /* [4:20]  zeroed if IPv4         */
-    __be16 dst_port;               /* [20:22] network byte order     */
-    __u8   protocol;               /* [22]    IPPROTO_*              */
-    __u8   is_v6;                  /* [23]    0=v4, 1=v6             */
+    __be32 dst_addr4;              /* [20:24] 0 if IPv6              */
+    __be16 src_port;               /* [24:26] network byte order     */
+    __be16 dst_port;               /* [26:28] network byte order     */
+    __u8   protocol;               /* [28]    IPPROTO_*              */
+    __u8   is_v6;                  /* [29]    0=v4, 1=v6             */
+    __u8   tcp_flags;              /* [30]    TCP flags; 0 if not TCP */
+    __u8   _pad;                   /* [31]    alignment               */
 };
 
-_Static_assert(sizeof(struct xdp_meta) == 24,
-    "xdp_meta must be 24 bytes for metadata area");
+_Static_assert(sizeof(struct xdp_meta) == 32,
+    "xdp_meta must be 32 bytes for metadata area");
 
 #include "headers/parser.h"
 
@@ -748,8 +896,11 @@ int xdp_root(struct xdp_md *ctx)
 
         /* Populate metadata for downstream stages */
         meta.src_addr4 = iph->saddr;       /* network byte order    */
+        meta.dst_addr4 = iph->daddr;       /* for conntrack 4-tuple */
+        meta.src_port  = l4.src_port;       /* network byte order    */
         meta.dst_port  = l4.dst_port;       /* network byte order    */
         meta.protocol  = l4.protocol;
+        meta.tcp_flags = l4.tcp_flags;     /* 0 unless TCP           */
         meta.is_v6     = 0;
         /* meta.src_addr6 stays zeroed (it's IPv4) */
 
@@ -787,10 +938,12 @@ int xdp_root(struct xdp_md *ctx)
         }
 
         /* Populate metadata */
+        meta.src_port = l4.src_port;
         meta.dst_port = l4.dst_port;
         meta.protocol = l4.protocol;
+        meta.tcp_flags = l4.tcp_flags;
         meta.is_v6    = 1;
-        /* meta.src_addr4 stays 0 (it's IPv6) */
+        /* meta.src_addr4 / dst_addr4 stay 0 (it's IPv6) */
         __builtin_memcpy(meta.src_addr6, &ip6h->saddr, 16);
 
         break;
@@ -850,22 +1003,23 @@ int xdp_root(struct xdp_md *ctx)
  * =================================================================== */
 
 /* -------------------------------------------------------------------
- * IPv4 prefix lengths to try, most-specific first.
- * /32 = exact host, /0 = default policy (match everything).
+ * Longest-prefix-match cascade bounds.
+ *
+ * The policy/rate/behavior lookups try every prefix length from most-
+ * specific (/32, /128) down to /0, stopping at the first match. We try
+ * EVERY length, not just byte boundaries: a previous version only tried
+ * {32,24,16,8,0} (v4) and {128,64,48,32,0} (v6), which silently dropped
+ * any rule written at a non-boundary CIDR such as 172.16.0.0/12 or a
+ * /20 allocation — the compiler wrote the entry but the kernel never
+ * looked it up. Iterating all lengths makes any CIDR honoured.
+ *
+ * Cost is bounded by the length range, and matching traffic exits the
+ * loop early at its rule's prefix. These are plain bounded loops (not
+ * #pragma unroll) so the program stays compact at 33/129 iterations.
  * ------------------------------------------------------------------- */
 
-static const __u8 v4_prefix_lengths[] = { 32, 24, 16, 8, 0 };
-#define V4_PREFIX_COUNT 5
-
-/* -------------------------------------------------------------------
- * IPv6 prefix lengths to try, most-specific first.
- * /128 = exact host, /0 = default policy.
- * Common boundaries: /128 (host), /64 (subnet), /48 (site),
- * /32 (ISP allocation), /0 (default).
- * ------------------------------------------------------------------- */
-
-static const __u8 v6_prefix_lengths[] = { 128, 64, 48, 32, 0 };
-#define V6_PREFIX_COUNT 5
+#define V4_PREFIX_MAX 32
+#define V6_PREFIX_MAX 128
 
 /* -------------------------------------------------------------------
  * mask_v4 — apply a prefix length mask to an IPv4 address.
@@ -971,13 +1125,12 @@ emit_net_event(struct xdp_meta *meta, __u8 action,
     e->src_addr4 = meta->src_addr4;
     __builtin_memcpy(e->src_addr6, meta->src_addr6, 16);
 
-    /* Destination address: not available in metadata (would need
-     * re-parsing). Set to 0 — userspace can correlate via conntrack
-     * if needed. Future optimisation: extend xdp_meta with dst. */
-    e->dst_addr4 = 0;
+    /* Destination IPv4 now carried in metadata (added for the SYN-flood
+     * conntrack 4-tuple); v6 dst is still not tracked. */
+    e->dst_addr4 = meta->dst_addr4;
     __builtin_memset(e->dst_addr6, 0, 16);
 
-    e->src_port  = 0;  /* Not tracked in current metadata */
+    e->src_port  = meta->src_port;
     e->dst_port  = meta->dst_port;
     e->protocol  = meta->protocol;
     e->action    = action;
@@ -1007,15 +1160,30 @@ emit_net_event(struct xdp_meta *meta, __u8 action,
  * Returns: pointer to matched net_value, or NULL.
  * ------------------------------------------------------------------- */
 
+/* net_flags_match — apply a rule's optional TCP-flag filter to a packet.
+ *
+ * A rule with tcp_flags_mask == 0 has no flag filter (matches any packet).
+ * Otherwise the packet matches only if the masked flag bits equal the rule's
+ * required bits — e.g. mask=SYN|ACK, required=SYN matches a bare SYN (scan /
+ * connection attempt) but not a SYN-ACK or mid-flow ACK. A flag mismatch
+ * means the rule does not apply, so the cascade keeps looking for a
+ * less-specific rule (handled by the callers below). */
+static __always_inline int
+net_flags_match(const struct net_value *val, __u8 tcp_flags)
+{
+    if (val->tcp_flags_mask == 0)
+        return 1;
+    return (tcp_flags & val->tcp_flags_mask) ==
+           (val->tcp_flags & val->tcp_flags_mask);
+}
+
 static __always_inline struct net_value *
-lookup_v4(__be32 src_addr, __u8 protocol, __be16 dst_port)
+lookup_v4(__be32 src_addr, __u8 protocol, __be16 dst_port, __u8 tcp_flags)
 {
     struct net_key_v4 key = {};
     struct net_value *val;
 
-    #pragma unroll
-    for (int i = 0; i < V4_PREFIX_COUNT; i++) {
-        __u8 plen = v4_prefix_lengths[i];
+    for (int plen = V4_PREFIX_MAX; plen >= 0; plen--) {
         __be32 masked = mask_v4(src_addr, plen);
 
         key.addr       = masked;
@@ -1025,14 +1193,14 @@ lookup_v4(__be32 src_addr, __u8 protocol, __be16 dst_port)
         key.protocol = protocol;
         key.port     = dst_port;
         val = bpf_map_lookup_elem(&net_ingress_v4, &key);
-        if (val)
+        if (val && net_flags_match(val, tcp_flags))
             return val;
 
         /* Try 2: port wildcard */
         if (dst_port != 0) {
             key.port = 0;
             val = bpf_map_lookup_elem(&net_ingress_v4, &key);
-            if (val)
+            if (val && net_flags_match(val, tcp_flags))
                 return val;
         }
 
@@ -1041,7 +1209,7 @@ lookup_v4(__be32 src_addr, __u8 protocol, __be16 dst_port)
             key.protocol = SENTINEL_PROTO_ANY;
             key.port     = 0;
             val = bpf_map_lookup_elem(&net_ingress_v4, &key);
-            if (val)
+            if (val && net_flags_match(val, tcp_flags))
                 return val;
         }
     }
@@ -1057,14 +1225,12 @@ lookup_v4(__be32 src_addr, __u8 protocol, __be16 dst_port)
  * ------------------------------------------------------------------- */
 
 static __always_inline struct net_value *
-lookup_v6(const __u8 *src_addr, __u8 protocol, __be16 dst_port)
+lookup_v6(const __u8 *src_addr, __u8 protocol, __be16 dst_port, __u8 tcp_flags)
 {
     struct net_key_v6 key = {};
     struct net_value *val;
 
-    #pragma unroll
-    for (int i = 0; i < V6_PREFIX_COUNT; i++) {
-        __u8 plen = v6_prefix_lengths[i];
+    for (int plen = V6_PREFIX_MAX; plen >= 0; plen--) {
         mask_v6(src_addr, plen, key.addr);
         key.prefix_len = plen;
 
@@ -1072,14 +1238,14 @@ lookup_v6(const __u8 *src_addr, __u8 protocol, __be16 dst_port)
         key.protocol = protocol;
         key.port     = dst_port;
         val = bpf_map_lookup_elem(&net_ingress_v6, &key);
-        if (val)
+        if (val && net_flags_match(val, tcp_flags))
             return val;
 
         /* Try 2: port wildcard */
         if (dst_port != 0) {
             key.port = 0;
             val = bpf_map_lookup_elem(&net_ingress_v6, &key);
-            if (val)
+            if (val && net_flags_match(val, tcp_flags))
                 return val;
         }
 
@@ -1088,7 +1254,7 @@ lookup_v6(const __u8 *src_addr, __u8 protocol, __be16 dst_port)
             key.protocol = SENTINEL_PROTO_ANY;
             key.port     = 0;
             val = bpf_map_lookup_elem(&net_ingress_v6, &key);
-            if (val)
+            if (val && net_flags_match(val, tcp_flags))
                 return val;
         }
     }
@@ -1132,8 +1298,11 @@ re_parse_meta(struct xdp_md *ctx, struct xdp_meta *meta)
         parse_l4(cursor, data_end, iph->protocol, &l4);
 
         meta->src_addr4 = iph->saddr;
+        meta->dst_addr4 = iph->daddr;
+        meta->src_port  = l4.src_port;
         meta->dst_port  = l4.dst_port;
         meta->protocol  = l4.protocol;
+        meta->tcp_flags = l4.tcp_flags;
         meta->is_v6     = 0;
         break;
 
@@ -1144,8 +1313,10 @@ re_parse_meta(struct xdp_md *ctx, struct xdp_meta *meta)
 
         parse_l4(cursor, data_end, ip6h->nexthdr, &l4);
 
+        meta->src_port = l4.src_port;
         meta->dst_port = l4.dst_port;
         meta->protocol = l4.protocol;
+        meta->tcp_flags = l4.tcp_flags;
         meta->is_v6    = 1;
         __builtin_memcpy(meta->src_addr6, &ip6h->saddr, 16);
         break;
@@ -1180,9 +1351,9 @@ int xdp_blocklist(struct xdp_md *ctx)
     /* ----- Policy lookup -------------------------------------------- */
 
     if (meta.is_v6) {
-        val = lookup_v6(meta.src_addr6, meta.protocol, meta.dst_port);
+        val = lookup_v6(meta.src_addr6, meta.protocol, meta.dst_port, meta.tcp_flags);
     } else {
-        val = lookup_v4(meta.src_addr4, meta.protocol, meta.dst_port);
+        val = lookup_v4(meta.src_addr4, meta.protocol, meta.dst_port, meta.tcp_flags);
     }
 
     if (!val) {
@@ -1195,6 +1366,16 @@ int xdp_blocklist(struct xdp_md *ctx)
 
     switch (val->action) {
     case SENTINEL_NET_ACTION_DROP:
+        if (val->flags & SENTINEL_FLAG_DRY_RUN) {
+            /* Dry-run: report what WOULD be dropped, but let the packet
+             * through so an operator can validate blast radius before
+             * enforcing. EVENT_DRYRUN_DROP is alert-only in userspace so
+             * it never triggers auto-blocking. Continue the pipeline (the
+             * packet survives, like audit). */
+            emit_net_event(&meta, SENTINEL_NET_ACTION_DROP,
+                           val, EVENT_DRYRUN_DROP);
+            goto tail_call_rate_limiter;
+        }
         emit_net_event(&meta, SENTINEL_NET_ACTION_DROP,
                        val, EVENT_PACKET_BLOCKED);
         return XDP_DROP;
@@ -1227,7 +1408,10 @@ int xdp_blocklist(struct xdp_md *ctx)
     }
 
 tail_call_rate_limiter:
-    bpf_tail_call(ctx, &xdp_progs, STAGE_RATE_LIMITER);
+    /* Continue the pipeline: blocklist → portscan → synflood → rate_limiter.
+     * The behavioral detectors run before the generic rate limiter so a
+     * scan/flood is recorded even when no pps limit is configured. */
+    bpf_tail_call(ctx, &xdp_progs, STAGE_PORTSCAN);
 
     /* Tail call failed — pass the packet (fail-open) */
     return XDP_PASS;
@@ -1282,13 +1466,30 @@ tail_call_rate_limiter:
  *   and a parallel code path.
  *
  * Window duration:
- *   Fixed at 1 second (1,000,000,000 nanoseconds). This is hardcoded
- *   because the BPF program cannot read userspace configuration at
- *   runtime. If variable windows are needed in the future, the window
- *   duration could be stored in a single-entry ARRAY map.
+ *   Configurable at runtime via the sentinel_config map (seeded by the
+ *   daemon). Defaults to 1 second when unseeded. get_rate_window_ns() /
+ *   get_behavior_window_ns() read it on the hot path with that fallback.
  * =================================================================== */
 
-#define RATE_WINDOW_NS  1000000000ULL  /* 1 second in nanoseconds */
+#define DEFAULT_WINDOW_NS  1000000000ULL  /* 1 second in nanoseconds */
+
+static __always_inline __u64 get_rate_window_ns(void)
+{
+    __u32 k = 0;
+    struct sentinel_cfg *c = bpf_map_lookup_elem(&sentinel_config, &k);
+    if (c && c->rate_window_ns)
+        return c->rate_window_ns;
+    return DEFAULT_WINDOW_NS;
+}
+
+static __always_inline __u64 get_behavior_window_ns(void)
+{
+    __u32 k = 0;
+    struct sentinel_cfg *c = bpf_map_lookup_elem(&sentinel_config, &k);
+    if (c && c->behavior_window_ns)
+        return c->behavior_window_ns;
+    return DEFAULT_WINDOW_NS;
+}
 
 /* -------------------------------------------------------------------
  * get_rate_limit — find the applicable pps_limit for a source.
@@ -1315,9 +1516,7 @@ get_rate_limit_v4(__be32 src_addr, __u8 protocol, __be16 dst_port,
     /* Try the same prefix/specificity cascade as the blocklist.
      * We stop at the first match that has a non-zero pps_limit. */
 
-    #pragma unroll
-    for (int i = 0; i < V4_PREFIX_COUNT; i++) {
-        __u8 plen = v4_prefix_lengths[i];
+    for (int plen = V4_PREFIX_MAX; plen >= 0; plen--) {
         __be32 masked = mask_v4(src_addr, plen);
 
         key.addr       = masked;
@@ -1419,6 +1618,9 @@ int xdp_rate_limiter(struct xdp_md *ctx)
         return XDP_PASS;
 
     /* ----- Find applicable rate limit ------------------------------- */
+    /* This is the generic volumetric limiter (all packets from a source).
+     * SYN-flood-specific detection lives in xdp_synflood, which correlates
+     * SYNs with ACKs rather than blindly counting packets. */
 
     get_rate_limit_v4(meta.src_addr4, meta.protocol,
                       meta.dst_port, &pps_limit, &burst_size);
@@ -1453,7 +1655,7 @@ int xdp_rate_limiter(struct xdp_md *ctx)
     /* Entry found — check window. */
     __u64 elapsed = now - state->window_start;
 
-    if (elapsed >= RATE_WINDOW_NS) {
+    if (elapsed >= get_rate_window_ns()) {
         /* Window expired — reset for new window. The race between
          * CPUs resetting the same counter is bounded: each may set
          * packet_count=1, but the window_start they write is within
@@ -1476,11 +1678,227 @@ int xdp_rate_limiter(struct xdp_md *ctx)
     if (new_count > effective_limit) {
         /* The event wire format keeps pps_current as __u32 for backward
          * compatibility. Truncation is safe within a single window
-         * (RATE_WINDOW_NS ≤ 1s) — no realistic NIC delivers >2^32
+         * (typically ≤1s) — no realistic NIC delivers >2^32
          * packets per second. */
         emit_rate_event(&meta, (__u32)new_count, pps_limit);
         return XDP_DROP;
     }
 
+    return XDP_PASS;
+}
+/* ===================================================================
+ * Behavioral-detection window + config lookup
+ * =================================================================== */
+
+
+/* get_behavior_config_v4 — resolve the scan / SYN-flood thresholds that
+ * apply to a source, using the same /32→/0 prefix cascade (proto=any,
+ * port=any) as the policy lookup. Zero thresholds mean "detector off".
+ * Returns 1 if any config matched, 0 otherwise. */
+static __always_inline int
+get_behavior_config_v4(__be32 src_addr, struct net_behavior_cfg *out)
+{
+    struct net_key_v4 key = {};
+    struct net_behavior_cfg *cfg;
+
+    out->scan_max_ports = 0;
+    out->synflood_max_open = 0;
+
+    for (int plen = V4_PREFIX_MAX; plen >= 0; plen--) {
+        key.addr       = mask_v4(src_addr, plen);
+        key.prefix_len = plen;
+        key.protocol   = SENTINEL_PROTO_ANY;
+        key.port       = 0;
+
+        cfg = bpf_map_lookup_elem(&net_behavior_config, &key);
+        if (cfg) {
+            out->scan_max_ports    = cfg->scan_max_ports;
+            out->synflood_max_open = cfg->synflood_max_open;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ===================================================================
+ * Stage 3 entry point: xdp_portscan
+ *
+ * Distinct-destination-port counter per source IP, per window. A host
+ * touching more than scan_max_ports distinct ports inside the window is
+ * port-scanning. We count connection-initiation packets only — TCP SYN
+ * (non-ACK) and UDP — so an established flow's data packets never inflate
+ * the distinct-port count. Detection emits EVENT_PORT_SCAN_DETECTED; the
+ * remediator blocks the source. Always tail-calls the SYN-flood stage.
+ * =================================================================== */
+
+SEC("xdp")
+int xdp_portscan(struct xdp_md *ctx)
+{
+    struct xdp_meta meta = {};
+
+    if (read_meta(ctx, &meta) < 0) {
+        if (re_parse_meta(ctx, &meta) < 0)
+            goto next;
+    }
+    if (meta.is_v6)
+        goto next;
+
+    struct net_behavior_cfg cfg;
+    if (!get_behavior_config_v4(meta.src_addr4, &cfg) || cfg.scan_max_ports == 0)
+        goto next;
+
+    /* Count probe packets, not established-flow traffic. For TCP that means
+     * any segment WITHOUT ACK set: a normal connection only sends non-ACK on
+     * its opening SYN, whereas scanners send non-ACK probes — SYN scans
+     * (SYN), and stealth scans FIN/NULL/XMAS (no ACK, by design, to slip
+     * past naive SYN-only filters). UDP scans count per packet. Anything
+     * with ACK is mid-flow traffic and is ignored. */
+    if (meta.protocol == IPPROTO_TCP) {
+        if (meta.tcp_flags & SENTINEL_TCP_ACK)
+            goto next; /* established-flow segment, not a probe */
+    } else if (meta.protocol != IPPROTO_UDP) {
+        goto next; /* scans ride on TCP (non-ACK) or UDP */
+    }
+
+    __u64 now = bpf_ktime_get_ns();
+
+    struct scan_state *st = bpf_map_lookup_elem(&net_scan_state, &meta.src_addr4);
+    if (!st) {
+        struct scan_state init = { .window_start = now, .distinct_ports = 0 };
+        bpf_map_update_elem(&net_scan_state, &meta.src_addr4, &init, BPF_ANY);
+        st = bpf_map_lookup_elem(&net_scan_state, &meta.src_addr4);
+        if (!st)
+            goto next;
+    }
+
+    if (now - st->window_start > get_behavior_window_ns()) {
+        st->window_start = now;
+        st->distinct_ports = 0;
+    }
+
+    /* Count this destination port once per window. The seen-map entry
+     * stores the window it was counted in; a stale entry from a previous
+     * window (different window_start) is treated as not-yet-seen. */
+    struct scan_seen_key sk = {
+        .src   = meta.src_addr4,
+        .dport = meta.dst_port,
+        ._pad  = 0,
+    };
+    __u64 *seen_win = bpf_map_lookup_elem(&net_scan_seen, &sk);
+    if (seen_win && *seen_win == st->window_start)
+        goto next; /* already counted this (src,port) this window */
+
+    bpf_map_update_elem(&net_scan_seen, &sk, &st->window_start, BPF_ANY);
+    __u32 count = __sync_fetch_and_add(&st->distinct_ports, 1) + 1;
+
+    if (count == cfg.scan_max_ports + 1) {
+        /* Crossed the threshold exactly once — emit a single scan event
+         * per window (count keeps climbing but we only alert on the edge). */
+        emit_net_event(&meta, SENTINEL_NET_ACTION_DROP, NULL,
+                       EVENT_PORT_SCAN_DETECTED);
+    }
+
+next:
+    bpf_tail_call(ctx, &xdp_progs, STAGE_SYNFLOOD);
+    return XDP_PASS;
+}
+
+/* ===================================================================
+ * Stage 4 entry point: xdp_synflood
+ *
+ * Real SYN-flood detection via SYN/ACK correlation, measured over a 1s
+ * window. A 4-tuple conntrack map records handshakes: a fresh SYN bumps
+ * the source's per-window `syns`, and the client's completing ACK (or an
+ * aborting RST) bumps `completions`. At the window boundary we judge the
+ * PREVIOUS window by its *unmatched* SYNs (syns − completions): SYNs that
+ * never finished a handshake within a whole second.
+ *
+ * Why window-boundary, not instantaneous: a legitimate burst of N
+ * concurrent connections has up to N handshakes briefly in flight, so an
+ * instantaneous half-open counter spikes to N and false-positives. But by
+ * the end of a 1-second window every legitimate handshake has completed
+ * (RTT << 1s), so syns ≈ completions and unmatched ≈ 0. Only a real flood
+ * — SYNs whose SYN-ACKs are never answered (spoofed/black-holed) — leaves
+ * unmatched high. RST-aborted attempts count as completions because they
+ * free the half-open slot and so are not a backlog-exhaustion threat.
+ *
+ * Emits EVENT_SYN_FLOOD once per window that exceeds synflood_max_open;
+ * the remediator blocks the source. Detection latency is up to one window
+ * for a sustained flood — the only attack worth auto-blocking.
+ * =================================================================== */
+
+SEC("xdp")
+int xdp_synflood(struct xdp_md *ctx)
+{
+    struct xdp_meta meta = {};
+
+    if (read_meta(ctx, &meta) < 0) {
+        if (re_parse_meta(ctx, &meta) < 0)
+            goto next;
+    }
+    if (meta.is_v6 || meta.protocol != IPPROTO_TCP)
+        goto next;
+
+    struct net_behavior_cfg cfg;
+    if (!get_behavior_config_v4(meta.src_addr4, &cfg) || cfg.synflood_max_open == 0)
+        goto next;
+
+    struct ct_key ck = {
+        .saddr = meta.src_addr4,
+        .daddr = meta.dst_addr4,
+        .sport = meta.src_port,
+        .dport = meta.dst_port,
+    };
+
+    __u8 syn = meta.tcp_flags & SENTINEL_TCP_SYN;
+    __u8 ack = meta.tcp_flags & SENTINEL_TCP_ACK;
+    __u8 rst = meta.tcp_flags & SENTINEL_TCP_RST;
+    __u64 now = bpf_ktime_get_ns();
+
+    struct synflood_state *st =
+        bpf_map_lookup_elem(&net_synflood_state, &meta.src_addr4);
+    if (!st) {
+        struct synflood_state init = { .window_start = now, .syns = 0, .completions = 0 };
+        bpf_map_update_elem(&net_synflood_state, &meta.src_addr4, &init, BPF_ANY);
+        st = bpf_map_lookup_elem(&net_synflood_state, &meta.src_addr4);
+        if (!st)
+            goto next;
+    }
+
+    /* Window roll: judge the window that just closed before resetting. */
+    if (now - st->window_start > get_behavior_window_ns()) {
+        __u32 syns = st->syns;
+        __u32 done = st->completions;
+        __u32 unmatched = syns > done ? syns - done : 0;
+        if (unmatched > cfg.synflood_max_open)
+            emit_net_event(&meta, SENTINEL_NET_ACTION_DROP, NULL, EVENT_SYN_FLOOD);
+        st->window_start = now;
+        st->syns = 0;
+        st->completions = 0;
+    }
+
+    if (syn && !ack) {
+        /* Fresh connection attempt — one new conntrack entry, count a SYN.
+         * A SYN retransmit (entry already present) is not double-counted. */
+        struct ct_val *ct = bpf_map_lookup_elem(&net_conntrack, &ck);
+        if (ct) {
+            ct->ts = now;
+            goto next;
+        }
+        struct ct_val nv = { .ts = now, .state = CT_STATE_SYN };
+        bpf_map_update_elem(&net_conntrack, &ck, &nv, BPF_ANY);
+        __sync_fetch_and_add(&st->syns, 1);
+    } else if (ack || rst) {
+        /* Completing ACK or aborting RST that matches a SYN we recorded:
+         * the handshake resolved, so credit a completion. */
+        struct ct_val *ct = bpf_map_lookup_elem(&net_conntrack, &ck);
+        if (ct && ct->state == CT_STATE_SYN) {
+            ct->state = CT_STATE_EST;
+            __sync_fetch_and_add(&st->completions, 1);
+        }
+    }
+
+next:
+    bpf_tail_call(ctx, &xdp_progs, STAGE_RATE_LIMITER);
     return XDP_PASS;
 }

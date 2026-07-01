@@ -546,7 +546,7 @@ rules:
 `)
 
 	resolver := mockInodeResolver(map[string]uint64{
-		"/etc/passwd":    12345,
+		"/etc/passwd":     12345,
 		"/var/log/syslog": 67890,
 	})
 

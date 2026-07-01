@@ -143,6 +143,140 @@ func TestCompileIPv4IngressFull(t *testing.T) {
 }
 
 // ===========================================================================
+// Compile: dry-run sets the net_value flags byte
+// ===========================================================================
+
+func TestCompileDryRunSetsFlagByte(t *testing.T) {
+	c := NewNetworkCompiler()
+	rule := &rules.NetworkRule{
+		ID:          "dryrun-drop",
+		Direction:   rules.TypeNetworkIngress,
+		Prefix:      netip.MustParsePrefix("203.0.113.0/24"),
+		Port:        8080,
+		Protocol:    rules.ProtoTCP,
+		RuleAction:  rules.ActionDrop,
+		Remediation: rules.RemediationConfig{DryRun: true},
+	}
+	irs, err := c.Compile(context.Background(), rule)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if got := irs[0].Value[1]; got&NetFlagDryRun == 0 {
+		t.Errorf("flags byte [1] = 0x%02x, want dry-run bit 0x%02x set", got, NetFlagDryRun)
+	}
+
+	// Without dry-run, the flags byte must not carry the dry-run bit.
+	rule.Remediation.DryRun = false
+	irs, _ = c.Compile(context.Background(), rule)
+	if got := irs[0].Value[1]; got&NetFlagDryRun != 0 {
+		t.Errorf("flags byte without dry-run = 0x%02x, dry-run bit should be clear", got)
+	}
+
+	// Remediation enabled sets its own bit, independent of dry-run.
+	rule.Remediation = rules.RemediationConfig{Enabled: true}
+	irs, _ = c.Compile(context.Background(), rule)
+	if got := irs[0].Value[1]; got&NetFlagRemediationEnabled == 0 {
+		t.Errorf("flags byte = 0x%02x, want remediation-enabled bit set", got)
+	}
+}
+
+// ===========================================================================
+// Compile: TCP-flag filter + dry-run encode into net_value bytes [1..3]
+// ===========================================================================
+
+func TestCompileEncodesFlagsAndDryRun(t *testing.T) {
+	c := NewNetworkCompiler()
+	rule := &rules.NetworkRule{
+		ID:          "xmas-drop",
+		Direction:   rules.TypeNetworkIngress,
+		Prefix:      netip.MustParsePrefix("0.0.0.0/0"),
+		Port:        80,
+		Protocol:    rules.ProtoTCP,
+		RuleAction:  rules.ActionDrop,
+		TCPFlags:    "xmas",
+		Remediation: rules.RemediationConfig{DryRun: true},
+	}
+	irs, err := c.Compile(context.Background(), rule)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	v := irs[0].Value
+	// [1] flags: dry-run bit set.
+	if v[1]&NetFlagDryRun == 0 {
+		t.Errorf("flags byte [1]=0x%02x, dry-run bit not set", v[1])
+	}
+	// [2]/[3] TCP flag filter for "xmas" = FIN|PSH|URG required & masked.
+	want := rules.TCPFlagPresets["xmas"]
+	if v[2] != want.Required || v[3] != want.Mask {
+		t.Errorf("tcp flags [2]=0x%02x [3]=0x%02x, want req=0x%02x mask=0x%02x", v[2], v[3], want.Required, want.Mask)
+	}
+
+	// No flag filter / no dry-run → bytes stay 0.
+	plain := &rules.NetworkRule{ID: "p", Direction: rules.TypeNetworkIngress,
+		Prefix: netip.MustParsePrefix("0.0.0.0/0"), Protocol: rules.ProtoTCP, RuleAction: rules.ActionDrop}
+	irs2, _ := c.Compile(context.Background(), plain)
+	if irs2[0].Value[1] != 0 || irs2[0].Value[2] != 0 || irs2[0].Value[3] != 0 {
+		t.Errorf("plain rule flag bytes not zero: %v", irs2[0].Value[1:4])
+	}
+}
+
+// ===========================================================================
+// Compile: behavioral detection seeds net_behavior_config
+// ===========================================================================
+
+func TestCompileSeedsBehaviorConfig(t *testing.T) {
+	c := NewNetworkCompiler()
+	rule := &rules.NetworkRule{
+		ID:         "guard",
+		Direction:  rules.TypeNetworkIngress,
+		Prefix:     netip.MustParsePrefix("0.0.0.0/0"),
+		Protocol:   rules.ProtoAny,
+		RuleAction: rules.ActionAudit,
+		SynFlood:   &rules.SynFloodConfig{MaxHalfOpen: 100},
+		PortScan:   &rules.PortScanConfig{MaxDistinctPorts: 20},
+	}
+	irs, err := c.Compile(context.Background(), rule)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	var cfg *rules.IR
+	for i := range irs {
+		if irs[i].MapName == MapNetBehaviorConfig {
+			cfg = &irs[i]
+		}
+	}
+	if cfg == nil {
+		t.Fatal("no net_behavior_config IR emitted")
+	}
+	if len(cfg.Value) != NetBehaviorCfgSize {
+		t.Fatalf("config value size %d, want %d", len(cfg.Value), NetBehaviorCfgSize)
+	}
+	scan := binary.NativeEndian.Uint32(cfg.Value[0:4])
+	syn := binary.NativeEndian.Uint32(cfg.Value[4:8])
+	if scan != 20 || syn != 100 {
+		t.Errorf("config = {scan:%d, syn:%d}, want {20, 100}", scan, syn)
+	}
+	// Key must use protocol=any, port=0 so the BPF cascade finds it.
+	if cfg.Key[5] != ProtoCodeAny || cfg.Key[6] != 0 || cfg.Key[7] != 0 {
+		t.Errorf("behavior key proto/port = %d/%d%d, want any/0", cfg.Key[5], cfg.Key[6], cfg.Key[7])
+	}
+
+	// No detection config → no behavior-config entry.
+	plain := &rules.NetworkRule{
+		ID: "plain", Direction: rules.TypeNetworkIngress,
+		Prefix: netip.MustParsePrefix("10.0.0.0/8"), Protocol: rules.ProtoTCP,
+		RuleAction: rules.ActionDrop,
+	}
+	irs2, _ := c.Compile(context.Background(), plain)
+	for _, ir := range irs2 {
+		if ir.MapName == MapNetBehaviorConfig {
+			t.Error("plain rule should not emit behavior config")
+		}
+	}
+}
+
+// ===========================================================================
 // Compile: IPv4 egress, no rate limit
 // ===========================================================================
 

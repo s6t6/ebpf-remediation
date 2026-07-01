@@ -13,6 +13,21 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpCtKey struct {
+	_     structs.HostLayout
+	Saddr uint32
+	Daddr uint32
+	Sport uint16
+	Dport uint16
+}
+
+type xdpCtVal struct {
+	_     structs.HostLayout
+	Ts    uint64
+	State uint8
+	Pad   [7]uint8
+}
+
 type xdpDropCounter struct {
 	_     structs.HostLayout
 	Count uint64
@@ -22,6 +37,12 @@ type xdpIpv4LpmKey struct {
 	_         structs.HostLayout
 	Prefixlen uint32
 	Addr      uint32
+}
+
+type xdpNetBehaviorCfg struct {
+	_               structs.HostLayout
+	ScanMaxPorts    uint32
+	SynfloodMaxOpen uint32
 }
 
 type xdpNetKeyV4 struct {
@@ -41,18 +62,46 @@ type xdpNetKeyV6 struct {
 }
 
 type xdpNetValue struct {
-	_         structs.HostLayout
-	Action    uint8
-	Flags     uint8
-	Pad       uint16
-	PpsLimit  uint32
-	BurstSize uint32
+	_            structs.HostLayout
+	Action       uint8
+	Flags        uint8
+	TcpFlags     uint8
+	TcpFlagsMask uint8
+	PpsLimit     uint32
+	BurstSize    uint32
 }
 
 type xdpRateState struct {
 	_           structs.HostLayout
 	WindowStart uint64
 	PacketCount uint64
+}
+
+type xdpScanSeenKey struct {
+	_     structs.HostLayout
+	Src   uint32
+	Dport uint16
+	Pad   uint16
+}
+
+type xdpScanState struct {
+	_             structs.HostLayout
+	WindowStart   uint64
+	DistinctPorts uint32
+	Pad           uint32
+}
+
+type xdpSentinelCfg struct {
+	_                structs.HostLayout
+	RateWindowNs     uint64
+	BehaviorWindowNs uint64
+}
+
+type xdpSynfloodState struct {
+	_           structs.HostLayout
+	WindowStart uint64
+	Syns        uint32
+	Completions uint32
 }
 
 // loadXdp returns the embedded CollectionSpec for xdp.
@@ -98,8 +147,10 @@ type xdpSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpProgramSpecs struct {
 	XdpBlocklist   *ebpf.ProgramSpec `ebpf:"xdp_blocklist"`
+	XdpPortscan    *ebpf.ProgramSpec `ebpf:"xdp_portscan"`
 	XdpRateLimiter *ebpf.ProgramSpec `ebpf:"xdp_rate_limiter"`
 	XdpRoot        *ebpf.ProgramSpec `ebpf:"xdp_root"`
+	XdpSynflood    *ebpf.ProgramSpec `ebpf:"xdp_synflood"`
 }
 
 // xdpMapSpecs contains maps before they are loaded into the kernel.
@@ -107,10 +158,16 @@ type xdpProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpMapSpecs struct {
 	DropsNetwork        *ebpf.MapSpec `ebpf:"drops_network"`
+	NetBehaviorConfig   *ebpf.MapSpec `ebpf:"net_behavior_config"`
+	NetConntrack        *ebpf.MapSpec `ebpf:"net_conntrack"`
 	NetIngressV4        *ebpf.MapSpec `ebpf:"net_ingress_v4"`
 	NetIngressV6        *ebpf.MapSpec `ebpf:"net_ingress_v6"`
 	NetRuntimeBlocklist *ebpf.MapSpec `ebpf:"net_runtime_blocklist"`
+	NetScanSeen         *ebpf.MapSpec `ebpf:"net_scan_seen"`
+	NetScanState        *ebpf.MapSpec `ebpf:"net_scan_state"`
+	NetSynfloodState    *ebpf.MapSpec `ebpf:"net_synflood_state"`
 	RbNetwork           *ebpf.MapSpec `ebpf:"rb_network"`
+	SentinelConfig      *ebpf.MapSpec `ebpf:"sentinel_config"`
 	XdpProgs            *ebpf.MapSpec `ebpf:"xdp_progs"`
 	XdpRateState        *ebpf.MapSpec `ebpf:"xdp_rate_state"`
 }
@@ -142,10 +199,16 @@ func (o *xdpObjects) Close() error {
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpMaps struct {
 	DropsNetwork        *ebpf.Map `ebpf:"drops_network"`
+	NetBehaviorConfig   *ebpf.Map `ebpf:"net_behavior_config"`
+	NetConntrack        *ebpf.Map `ebpf:"net_conntrack"`
 	NetIngressV4        *ebpf.Map `ebpf:"net_ingress_v4"`
 	NetIngressV6        *ebpf.Map `ebpf:"net_ingress_v6"`
 	NetRuntimeBlocklist *ebpf.Map `ebpf:"net_runtime_blocklist"`
+	NetScanSeen         *ebpf.Map `ebpf:"net_scan_seen"`
+	NetScanState        *ebpf.Map `ebpf:"net_scan_state"`
+	NetSynfloodState    *ebpf.Map `ebpf:"net_synflood_state"`
 	RbNetwork           *ebpf.Map `ebpf:"rb_network"`
+	SentinelConfig      *ebpf.Map `ebpf:"sentinel_config"`
 	XdpProgs            *ebpf.Map `ebpf:"xdp_progs"`
 	XdpRateState        *ebpf.Map `ebpf:"xdp_rate_state"`
 }
@@ -153,10 +216,16 @@ type xdpMaps struct {
 func (m *xdpMaps) Close() error {
 	return _XdpClose(
 		m.DropsNetwork,
+		m.NetBehaviorConfig,
+		m.NetConntrack,
 		m.NetIngressV4,
 		m.NetIngressV6,
 		m.NetRuntimeBlocklist,
+		m.NetScanSeen,
+		m.NetScanState,
+		m.NetSynfloodState,
 		m.RbNetwork,
+		m.SentinelConfig,
 		m.XdpProgs,
 		m.XdpRateState,
 	)
@@ -173,15 +242,19 @@ type xdpVariables struct {
 // It can be passed to loadXdpObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpPrograms struct {
 	XdpBlocklist   *ebpf.Program `ebpf:"xdp_blocklist"`
+	XdpPortscan    *ebpf.Program `ebpf:"xdp_portscan"`
 	XdpRateLimiter *ebpf.Program `ebpf:"xdp_rate_limiter"`
 	XdpRoot        *ebpf.Program `ebpf:"xdp_root"`
+	XdpSynflood    *ebpf.Program `ebpf:"xdp_synflood"`
 }
 
 func (p *xdpPrograms) Close() error {
 	return _XdpClose(
 		p.XdpBlocklist,
+		p.XdpPortscan,
 		p.XdpRateLimiter,
 		p.XdpRoot,
+		p.XdpSynflood,
 	)
 }
 

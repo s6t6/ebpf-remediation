@@ -51,27 +51,12 @@ func (r *FSRule) Validate() error {
 		}
 	}
 
-	// FS rules support deny, audit, kill (SIGKILL), suspend (SIGSTOP).
-	// "drop" makes no sense — there's no packet to drop.
-	switch r.RuleAction {
-	case ActionDeny, ActionAudit, ActionKill, ActionSuspend:
-		// valid
-	default:
-		return &ValidationError{
-			RuleID: r.ID,
-			Field:  "action",
-			Reason: fmt.Sprintf("fs rules support deny, audit, kill, suspend — got %q", r.RuleAction),
-		}
-	}
-
-	// Audit rules with kill/suspend actions are contradictory.
-	// Audit means "allow but log"; kill means "terminate the process".
-	if r.FSRuleType == TypeFSAudit && (r.RuleAction == ActionKill || r.RuleAction == ActionSuspend) {
-		return &ValidationError{
-			RuleID: r.ID,
-			Field:  "action",
-			Reason: "audit rules cannot use kill or suspend — use fs_block type instead",
-		}
+	// Action validity is defined per type in the schema (validActionsByType):
+	// fs_block accepts deny, audit, kill, suspend; fs_audit accepts only
+	// deny, audit (kill/suspend on an audit rule are contradictory). "drop"
+	// makes no sense here — there's no packet to drop.
+	if !actionAllowed(r.FSRuleType, r.RuleAction) {
+		return actionError(r.ID, r.FSRuleType, r.RuleAction)
 	}
 
 	return nil

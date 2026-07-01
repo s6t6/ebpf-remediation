@@ -1,0 +1,108 @@
+<h2>{{if .IsEdit}}Edit rule{{else}}New rule{{end}}</h2>
+{{if .Err}}
+  <p class="bad">{{.Err}}</p>
+  <button class="mini" hx-get="/rules/close" hx-target="#editor" hx-swap="innerHTML">Back</button>
+{{else}}
+<form id="rule-form"
+      hx-post="/rules/save" hx-target="#editor" hx-swap="innerHTML"
+      data-type="{{.Type}}" data-action="{{.Action}}">
+  <input type="hidden" name="file" value="{{.File}}">
+  <input type="hidden" name="orig_id" value="{{.OrigID}}">
+
+  <div class="form-grid">
+    <label>Rule type
+      <select id="f-type" name="type">
+        {{- $cur := .Type}}
+        {{range .TypeGroups}}
+        <optgroup label="{{.Label}}">
+          {{range .Options}}<option value="{{.Type}}" {{if eq .Type $cur}}selected{{end}}>{{.Label}}</option>{{end}}
+        </optgroup>
+        {{end}}
+      </select>
+    </label>
+
+    <label>Rule ID
+      <input type="text" name="id" value="{{.ID}}" placeholder="block-bad-subnet" required>
+    </label>
+
+    <label>Action
+      <select id="f-action" name="action">
+        {{- $a := .Action}}
+        {{range .CurrentActions}}<option value="{{.}}" {{if eq . $a}}selected{{end}}>{{.}}</option>{{end}}
+      </select>
+    </label>
+  </div>
+
+  <!-- Type-specific fields. Each carries the rule types it applies to; the
+       script below shows only those matching the selected type. -->
+  <div class="form-grid">
+    {{$vals := .Values}}
+    {{range .Fields}}
+    <label class="rule-field" data-types="{{join .Types " "}}" data-field="{{.Name}}">
+      {{.Label}}
+      {{- $v := index $vals .Name}}
+      {{if eq .Kind "select"}}
+        <select name="{{.Name}}">
+          {{range .Options}}<option value="{{.}}" {{if eq . $v}}selected{{end}}>{{.}}</option>{{end}}
+        </select>
+      {{else if eq .Kind "number"}}
+        <input type="number" name="{{.Name}}" value="{{$v}}" min="0" placeholder="{{.Placeholder}}">
+      {{else if eq .Kind "checkbox"}}
+        <input type="checkbox" name="{{.Name}}" value="1" {{if eq $v "1"}}checked{{end}}>
+      {{else}}
+        <input type="text" name="{{.Name}}" value="{{$v}}" placeholder="{{.Placeholder}}">
+      {{end}}
+      {{if .Help}}<span class="muted small">{{.Help}}</span>{{end}}
+    </label>
+    {{end}}
+  </div>
+
+  <fieldset class="group">
+    <legend>Auto-remediation</legend>
+    <label class="check"><input type="checkbox" name="rem_enabled" value="1" {{if .RemEnabled}}checked{{end}}> Enabled</label>
+    <label class="check"><input type="checkbox" name="rem_confirm" value="1" {{if .RemConfirm}}checked{{end}}> Require confirmation</label>
+    <label class="check"><input type="checkbox" name="rem_dryrun" value="1" {{if .RemDryRun}}checked{{end}}> Dry-run</label>
+  </fieldset>
+
+  <div class="row">
+    <button type="submit" class="primary">Validate &amp; save</button>
+    <button type="button" hx-get="/rules/close" hx-target="#editor" hx-swap="innerHTML">Cancel</button>
+  </div>
+  <p class="muted small">Fields and actions come from the rule compiler — only rules it accepts can be built here.
+     The form is converted to YAML and validated before saving; an invalid rule is rejected and nothing is written.</p>
+</form>
+
+<script>
+(function () {
+  var form = document.getElementById("rule-form");
+  if (!form) return;
+  var ACTIONS = {{.ActionsJSON}};
+  var typeSel = document.getElementById("f-type");
+  var actSel = document.getElementById("f-action");
+
+  function rebuildActions(want) {
+    var acts = ACTIONS[typeSel.value] || [];
+    var keep = want || actSel.value;
+    actSel.innerHTML = "";
+    acts.forEach(function (a) {
+      var o = document.createElement("option");
+      o.value = a; o.textContent = a;
+      if (a === keep) o.selected = true;
+      actSel.appendChild(o);
+    });
+  }
+  function showFields() {
+    var t = typeSel.value;
+    form.querySelectorAll(".rule-field").forEach(function (el) {
+      var types = (el.dataset.types || "").split(" ");
+      el.style.display = (types.indexOf(t) >= 0) ? "" : "none";
+    });
+  }
+  function refresh(wantAction) { rebuildActions(wantAction); showFields(); }
+
+  // Initialise from server-rendered state, then react to type changes.
+  refresh(form.dataset.action);
+  typeSel.addEventListener("change", function () { refresh(); });
+})();
+</script>
+{{end}}

@@ -314,16 +314,18 @@ int BPF_PROG(sentinel_file_open, struct file *file)
  *   4. Look up inode in policy map for enforcement decision
  *
  * Two-level lookup:
- *   1. Try exact inode match
- *   2. If no match, try inode=0 (wildcard — global setattr policy)
+ *   1. Try exact inode match (dev, ino) for specific file policy.
+ *   2. If no match, try wildcard match (dev=0, ino=0) for global policy.
  *
  * The wildcard allows a single rule to block ALL chmod +s operations
  * system-wide without enumerating every binary.
  * =================================================================== */
 
+struct mnt_idmap; /* opaque — kernel 6.3+ added this leading setattr arg */
+
 SEC("lsm/inode_setattr")
-int BPF_PROG(sentinel_inode_setattr, struct dentry *dentry,
-             struct iattr *attr)
+int BPF_PROG(sentinel_inode_setattr, struct mnt_idmap *idmap,
+             struct dentry *dentry, struct iattr *attr)
 {
     struct fs_key key = {};
     struct fs_value *val;
@@ -340,7 +342,7 @@ int BPF_PROG(sentinel_inode_setattr, struct dentry *dentry,
     ino = BPF_CORE_READ(dentry, d_inode, i_ino);
     if (ino == 0)
         return 0;
-    dev = BPF_CORE_READ(dentry, d_sb, s_dev);
+    dev = BPF_CORE_READ(dentry, d_inode, i_sb, s_dev);
 
     /* Read the file's CURRENT mode so we can compare against the
      * requested mode. Without this comparison, any chmod on an

@@ -21,10 +21,10 @@ type mockRule struct {
 	validateErr error
 }
 
-func (m *mockRule) RuleID() string         { return m.id }
-func (m *mockRule) Type() rules.RuleType   { return m.ruleType }
+func (m *mockRule) RuleID() string             { return m.id }
+func (m *mockRule) Type() rules.RuleType       { return m.ruleType }
 func (m *mockRule) Subsystem() rules.Subsystem { return m.subsystem }
-func (m *mockRule) Validate() error        { return m.validateErr }
+func (m *mockRule) Validate() error            { return m.validateErr }
 
 // mockCompiler is a controllable RuleCompiler for testing engine routing.
 type mockCompiler struct {

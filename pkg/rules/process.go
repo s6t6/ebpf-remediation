@@ -11,14 +11,14 @@ import "fmt"
 //   - Reverse shell spawning (inode allowlist blocks unauthorized interpreters)
 //   - SUID binary planting (security_inode_setattr blocks chmod +s)
 type ProcessRule struct {
-	ID             string            `yaml:"id"`
-	ProcessType    RuleType          `yaml:"type"`   // TypeProcessExec, TypeProcessSetattr, TypeProcessCaps
-	Binary         string            `yaml:"binary"` // Path to binary, resolved to (dev,inode) at compile time
-	Device         uint32            `yaml:"device"` // Populated by compiler from Binary; manual override possible
-	Inode          uint64            `yaml:"inode"`  // Populated by compiler from Binary; manual override possible
-	Capability     string            `yaml:"capability,omitempty"` // e.g., "cap_sys_admin" (only for TypeProcessCaps)
-	RuleAction     Action            `yaml:"action"`
-	Remediation    RemediationConfig `yaml:"remediation,omitempty"`
+	ID          string            `yaml:"id"`
+	ProcessType RuleType          `yaml:"type"`                 // TypeProcessExec, TypeProcessSetattr, TypeProcessCaps
+	Binary      string            `yaml:"binary"`               // Path to binary, resolved to (dev,inode) at compile time
+	Device      uint32            `yaml:"device"`               // Populated by compiler from Binary; manual override possible
+	Inode       uint64            `yaml:"inode"`                // Populated by compiler from Binary; manual override possible
+	Capability  string            `yaml:"capability,omitempty"` // e.g., "cap_sys_admin" (only for TypeProcessCaps)
+	RuleAction  Action            `yaml:"action"`
+	Remediation RemediationConfig `yaml:"remediation,omitempty"`
 }
 
 func (r *ProcessRule) RuleID() string       { return r.ID }
@@ -63,28 +63,18 @@ func (r *ProcessRule) validateExec() error {
 	}
 	// Exec rules support: deny (block execution), allow (allowlist entry),
 	// kill (terminate the process attempting exec), audit (log only).
-	switch r.RuleAction {
-	case ActionDeny, ActionAllow, ActionKill, ActionAudit:
-		// valid
-	default:
-		return &ValidationError{
-			RuleID: r.ID,
-			Field:  "action",
-			Reason: fmt.Sprintf("exec rules support deny, allow, kill, audit — got %q", r.RuleAction),
-		}
+	if !actionAllowed(r.ProcessType, r.RuleAction) {
+		return actionError(r.ID, r.ProcessType, r.RuleAction)
 	}
 	return nil
 }
 
 // validateSetattr checks rules for security_inode_setattr (SUID/SGID control).
 func (r *ProcessRule) validateSetattr() error {
-	// Setattr rules always deny — the only purpose is blocking chmod +s.
-	if r.RuleAction != ActionDeny && r.RuleAction != ActionAudit {
-		return &ValidationError{
-			RuleID: r.ID,
-			Field:  "action",
-			Reason: fmt.Sprintf("setattr rules support deny or audit — got %q", r.RuleAction),
-		}
+	// Setattr rules support deny or audit — the only purpose is blocking
+	// (or logging) chmod +s.
+	if !actionAllowed(r.ProcessType, r.RuleAction) {
+		return actionError(r.ID, r.ProcessType, r.RuleAction)
 	}
 	return nil
 }
@@ -105,31 +95,15 @@ func (r *ProcessRule) validateCaps() error {
 			Reason: fmt.Sprintf("unknown capability %q", r.Capability),
 		}
 	}
-	switch r.RuleAction {
-	case ActionDeny, ActionAudit, ActionAllow:
-		// valid
-	default:
-		return &ValidationError{
-			RuleID: r.ID,
-			Field:  "action",
-			Reason: fmt.Sprintf("caps rules support deny, audit, allow — got %q", r.RuleAction),
-		}
+	if !actionAllowed(r.ProcessType, r.RuleAction) {
+		return actionError(r.ID, r.ProcessType, r.RuleAction)
 	}
 	return nil
 }
 
-// validCapability checks against the capabilities we actually handle.
-// This is deliberately a subset — only capabilities that are security-relevant
-// for the threat model (namespace escapes, privilege escalation).
+// validCapability checks against the capabilities we actually handle, defined
+// once in knownCapabilities (see schema.go) and shared with KnownCapabilities()
+// so the validator and any UI picker can never disagree.
 func validCapability(cap string) bool {
-	known := map[string]bool{
-		"cap_sys_admin":  true, // Namespace escapes (CVE-2022-0492)
-		"cap_net_admin":  true, // Network namespace manipulation
-		"cap_sys_ptrace": true, // Process injection
-		"cap_setuid":     true, // UID manipulation
-		"cap_setgid":     true, // GID manipulation
-		"cap_dac_override": true, // Bypass file permission checks
-		"cap_fowner":     true, // Bypass ownership checks
-	}
-	return known[cap]
+	return knownCapabilities[cap]
 }

@@ -68,6 +68,7 @@ struct l4_info {
     __be16 src_port;
     __be16 dst_port;
     __u8   protocol;
+    __u8   tcp_flags;  /* TCP flag byte (FIN..URG); 0 for non-TCP */
 };
 
 /* -------------------------------------------------------------------
@@ -269,9 +270,10 @@ chase_ipv6_exthdrs(void **cursor, void *data_end, __u8 *proto)
 static __always_inline int __attribute__((unused))
 parse_l4(void *data, void *data_end, __u8 proto, struct l4_info *info)
 {
-    info->protocol = proto;
-    info->src_port = 0;
-    info->dst_port = 0;
+    info->protocol  = proto;
+    info->src_port  = 0;
+    info->dst_port  = 0;
+    info->tcp_flags = 0;
 
     switch (proto) {
     case IPPROTO_TCP: {
@@ -280,6 +282,11 @@ parse_l4(void *data, void *data_end, __u8 proto, struct l4_info *info)
             return -1;
         info->src_port = tcp->source;
         info->dst_port = tcp->dest;
+        /* Flags are byte 13 of the TCP header (the full 20-byte header
+         * is bounds-checked above). Read the raw byte rather than
+         * tcphdr bitfields to avoid depending on the bitfield layout
+         * in the CO-RE vmlinux subset. */
+        info->tcp_flags = ((__u8 *)tcp)[13];
         break;
     }
     case IPPROTO_UDP: {

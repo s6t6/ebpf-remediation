@@ -1,0 +1,6 @@
+<div class="editor-placeholder muted">
+  Select a rule's <b>Edit</b> button, or click <b>+ New rule</b> to create one.
+</div>
+{{if .ToastMsg}}
+<div id="toast" class="toast toast-{{.ToastKind}}" hx-swap-oob="true">{{.ToastMsg}}</div>
+{{end}}

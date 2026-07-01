@@ -795,6 +795,115 @@ func TestReconcilerComputeDriftAndSync(t *testing.T) {
 	<-startErr // wait for Start to return
 }
 
+// flattenApplied returns every IR passed to ApplyAtomic across all calls,
+// keyed by "<map>\x00<key>" for presence checks.
+func flattenApplied(inj *fakeInjector) map[string]rules.IR {
+	inj.mu.Lock()
+	defer inj.mu.Unlock()
+	out := map[string]rules.IR{}
+	for _, batch := range inj.applied {
+		for _, ir := range batch {
+			out[ir.MapName+"\x00"+string(ir.Key)] = ir
+		}
+	}
+	return out
+}
+
+// TestReconcilerConvergesMultiEntryRuleInOneCycle locks in the fix for the
+// convergence bug where a rule that expands to several map entries under one
+// rule ID only got ONE entry re-injected per sync (the rest stayed perpetually
+// missing). A rate-limited network rule is the real-world trigger: it seeds
+// both net_ingress_v4 and xdp_rate_state under the same rule ID.
+func TestReconcilerConvergesMultiEntryRuleInOneCycle(t *testing.T) {
+	rule := &rules.NetworkRule{ID: "rate-rule", Direction: rules.TypeNetworkIngress}
+	// One rule, two map entries, SAME SourceRuleID.
+	policyIR := rules.IR{MapName: "net_ingress_v4", Key: []byte{10, 99, 0, 0}, Value: []byte{1}, SourceRuleID: "rate-rule"}
+	rateIR := rules.IR{MapName: "xdp_rate_state", Key: []byte{10, 99, 0, 0}, Value: []byte{5}, SourceRuleID: "rate-rule"}
+
+	inj := newFakeInjector()
+	inj.mapNames = []string{"net_ingress_v4", "xdp_rate_state"}
+	// Both maps start empty → both entries are missing.
+
+	cfg := validReconcileCfg()
+	cfg.PolicyMaps = []string{"net_ingress_v4", "xdp_rate_state"}
+	cfg.AdditiveMaps = []string{"xdp_rate_state"}
+
+	r, err := NewReconciler(cfg,
+		newFakeParser([]rules.Rule{rule}),
+		&fakeEngine{irs: []rules.IR{policyIR, rateIR}},
+		inj, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Start(ctx)
+	time.Sleep(40 * time.Millisecond)
+
+	rep, err := r.ForceSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Missing) != 2 {
+		t.Fatalf("expected 2 missing entries, got %d (%v)", len(rep.Missing), rep.Missing)
+	}
+
+	// The whole point: a SINGLE sync must inject BOTH entries, not just one.
+	applied := flattenApplied(inj)
+	if _, ok := applied["net_ingress_v4\x00"+string([]byte{10, 99, 0, 0})]; !ok {
+		t.Error("policy entry was not injected")
+	}
+	if _, ok := applied["xdp_rate_state\x00"+string([]byte{10, 99, 0, 0})]; !ok {
+		t.Error("rate-state entry was not injected in the same cycle (multi-entry convergence bug regressed)")
+	}
+}
+
+// TestReconcilerLeavesPresentAdditiveEntryAlone is the other half of the fix:
+// an additive-map entry that is already present must never be re-injected, even
+// when a sibling entry under the same rule is missing — otherwise convergence
+// would clobber the kernel's live rate-limit counter back to the seed value.
+func TestReconcilerLeavesPresentAdditiveEntryAlone(t *testing.T) {
+	rule := &rules.NetworkRule{ID: "rate-rule", Direction: rules.TypeNetworkIngress}
+	policyIR := rules.IR{MapName: "net_ingress_v4", Key: []byte{10, 99, 0, 0}, Value: []byte{1}, SourceRuleID: "rate-rule"}
+	rateIR := rules.IR{MapName: "xdp_rate_state", Key: []byte{10, 99, 0, 0}, Value: []byte{5}, SourceRuleID: "rate-rule"}
+
+	inj := newFakeInjector()
+	inj.mapNames = []string{"net_ingress_v4", "xdp_rate_state"}
+	// Policy entry missing; rate-state entry PRESENT but with a kernel-mutated
+	// value (counter advanced) different from the desired seed.
+	inj.snapshots["xdp_rate_state"] = []rules.IR{
+		{MapName: "xdp_rate_state", Key: []byte{10, 99, 0, 0}, Value: []byte{200}},
+	}
+
+	cfg := validReconcileCfg()
+	cfg.PolicyMaps = []string{"net_ingress_v4", "xdp_rate_state"}
+	cfg.AdditiveMaps = []string{"xdp_rate_state"}
+
+	r, err := NewReconciler(cfg,
+		newFakeParser([]rules.Rule{rule}),
+		&fakeEngine{irs: []rules.IR{policyIR, rateIR}},
+		inj, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Start(ctx)
+	time.Sleep(40 * time.Millisecond)
+
+	if _, err := r.ForceSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	applied := flattenApplied(inj)
+	if _, ok := applied["net_ingress_v4\x00"+string([]byte{10, 99, 0, 0})]; !ok {
+		t.Error("missing policy entry should have been injected")
+	}
+	if _, ok := applied["xdp_rate_state\x00"+string([]byte{10, 99, 0, 0})]; ok {
+		t.Error("present additive entry was re-injected — would clobber the live kernel counter")
+	}
+}
+
 func TestReconcilerDetectsStaleAndModified(t *testing.T) {
 	// Desired: one IR with value [1].
 	desiredIR := rules.IR{MapName: "m1", Key: []byte("k1"), Value: []byte{1}, SourceRuleID: "r1"}

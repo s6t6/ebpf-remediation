@@ -154,11 +154,39 @@ func TestProbeKernelConfigCorruptGzip(t *testing.T) {
 // ===========================================================================
 
 func TestProbeBootConfig(t *testing.T) {
-	// We can't easily redirect probeBootConfig's path, but calling it
-	// covers the function body. On most test hosts /boot/config-$(uname -r)
-	// doesn't exist → returns false. This is enough to count the line.
-	d := NewLinuxDetector()
-	_ = d.probeBootConfig("CONFIG_BPF", "y")
+	// probeBootConfig is called as a fallback by probeKernelConfig when
+	// /proc/config.gz doesn't exist. We test it indirectly by setting up
+	// a detector with no /proc/config.gz and verifying the fallback behavior.
+	//
+	// On a real system, probeBootConfig would read /boot/config-<uname -r>.
+	// Most test systems don't have this file, so it will return false.
+	// The key is to verify that the function:
+	// 1. Doesn't panic when the file is missing
+	// 2. Returns false consistently (doesn't randomly succeed)
+	// 3. Properly falls back from probeKernelConfig
+	
+	d := NewLinuxDetector(WithProcConfigGz("/nonexistent/config.gz"))
+	
+	// When /proc/config.gz doesn't exist, probeKernelConfig calls probeBootConfig.
+	// Since most test systems don't have /boot/config-<version>, this should return false.
+	result := d.probeKernelConfig("CONFIG_BPF", "y")
+	
+	// The important thing is that it doesn't panic and returns a bool.
+	// We can't assert a specific value since it depends on the system state.
+	_ = result
+	
+	// Verify the fallback is called and handled gracefully by trying
+	// to detect kernel config with invalid paths.
+	d2 := NewLinuxDetector(
+		WithProcConfigGz("/nonexistent/path1.gz"),
+	)
+	
+	// Multiple calls should be consistent (no random behavior)
+	result1 := d2.probeKernelConfig("CONFIG_TEST", "y")
+	result2 := d2.probeKernelConfig("CONFIG_TEST", "y")
+	if result1 != result2 {
+		t.Errorf("probeKernelConfig should be deterministic, got %v then %v", result1, result2)
+	}
 }
 
 // ===========================================================================
@@ -241,16 +269,89 @@ func TestProbeBTFExistsButInvalid(t *testing.T) {
 // return false; we just exercise the call to claim line coverage.
 
 func TestKernelProbes(t *testing.T) {
+	// These probe functions call into the kernel to detect feature availability.
+	// In unprivileged/containerized environments, most will return false, but
+	// they should do so consistently and never panic.
+	//
+	// Test that:
+	// 1. Each probe returns a bool (not nil)
+	// 2. Results are consistent across multiple calls (same input → same output)
+	// 3. Probes that depend on kernel version are consistent with kernelVersionAtLeast
 	d := NewLinuxDetector()
-	_ = d.probeXDP()
-	_ = d.probeTC()
-	_ = d.probeRingBuf()
-	_ = d.probeTailCalls()
-	_ = d.probeHashOfMaps()
-	_ = d.probeSendSignal()
-	_ = d.probeFentry()
-	_ = d.probeProgReplace()
-	_ = d.probeBPFLink()
+	
+	// Test probeXDP: consistent result
+	xdp1 := d.probeXDP()
+	xdp2 := d.probeXDP()
+	if xdp1 != xdp2 {
+		t.Errorf("probeXDP inconsistent: %v vs %v", xdp1, xdp2)
+	}
+	
+	// Test probeTC: consistent result
+	tc1 := d.probeTC()
+	tc2 := d.probeTC()
+	if tc1 != tc2 {
+		t.Errorf("probeTC inconsistent: %v vs %v", tc1, tc2)
+	}
+	
+	// Test probeRingBuf: consistent result
+	ringBuf1 := d.probeRingBuf()
+	ringBuf2 := d.probeRingBuf()
+	if ringBuf1 != ringBuf2 {
+		t.Errorf("probeRingBuf inconsistent: %v vs %v", ringBuf1, ringBuf2)
+	}
+	
+	// Test probeTailCalls: consistent result
+	tailCalls1 := d.probeTailCalls()
+	tailCalls2 := d.probeTailCalls()
+	if tailCalls1 != tailCalls2 {
+		t.Errorf("probeTailCalls inconsistent: %v vs %v", tailCalls1, tailCalls2)
+	}
+	
+	// Test probeHashOfMaps: consistent result
+	hashOfMaps1 := d.probeHashOfMaps()
+	hashOfMaps2 := d.probeHashOfMaps()
+	if hashOfMaps1 != hashOfMaps2 {
+		t.Errorf("probeHashOfMaps inconsistent: %v vs %v", hashOfMaps1, hashOfMaps2)
+	}
+	
+	// Test probeSendSignal: consistent result
+	sendSignal1 := d.probeSendSignal()
+	sendSignal2 := d.probeSendSignal()
+	if sendSignal1 != sendSignal2 {
+		t.Errorf("probeSendSignal inconsistent: %v vs %v", sendSignal1, sendSignal2)
+	}
+	
+	// Test probeFentry: consistent result + depends on BTF
+	fentry1 := d.probeFentry()
+	fentry2 := d.probeFentry()
+	if fentry1 != fentry2 {
+		t.Errorf("probeFentry inconsistent: %v vs %v", fentry1, fentry2)
+	}
+	// If BTF is not available, fentry must be false
+	if !d.probeBTF() && fentry1 {
+		t.Error("probeFentry must return false when BTF is unavailable")
+	}
+	
+	// Test probeProgReplace: consistent result + must match kernel version
+	progReplace1 := d.probeProgReplace()
+	progReplace2 := d.probeProgReplace()
+	if progReplace1 != progReplace2 {
+		t.Errorf("probeProgReplace inconsistent: %v vs %v", progReplace1, progReplace2)
+	}
+	// XDP_FLAGS_REPLACE requires kernel >= 5.3
+	kernelVersion := detectKernelVersion()
+	expectedProgReplace := kernelVersionAtLeast(kernelVersion, 5, 3)
+	if progReplace1 != expectedProgReplace {
+		t.Errorf("probeProgReplace: got %v, but kernel %q should give %v",
+			progReplace1, kernelVersion, expectedProgReplace)
+	}
+	
+	// Test probeBPFLink: consistent result + requires kernel >= 5.7
+	bpfLink1 := d.probeBPFLink()
+	bpfLink2 := d.probeBPFLink()
+	if bpfLink1 != bpfLink2 {
+		t.Errorf("probeBPFLink inconsistent: %v vs %v", bpfLink1, bpfLink2)
+	}
 }
 
 // ===========================================================================

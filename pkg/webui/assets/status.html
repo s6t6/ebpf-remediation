@@ -1,0 +1,60 @@
+<h2>Status
+  {{if .Overall}}<span class="pill ok">healthy</span>{{else}}<span class="pill bad">degraded</span>{{end}}
+</h2>
+
+<div class="kv">
+  <div><span class="muted">Uptime</span><b>{{.Uptime}}</b></div>
+  <div><span class="muted">Rules loaded</span><b>{{.RulesLoaded}}</b></div>
+  <div><span class="muted">Reconciler</span>
+    {{if .Reconciler}}<b class="ok">ok</b>{{else}}<b class="bad">error</b>{{end}}</div>
+</div>
+
+<h3>Circuit breaker
+  {{if eq .CBState "closed"}}<span class="pill ok">{{.CBState}}</span>
+  {{else if eq .CBState "half-open"}}<span class="pill warn">{{.CBState}}</span>
+  {{else}}<span class="pill bad">{{.CBState}}</span>{{end}}
+</h3>
+<div class="kv">
+  <div><span class="muted">Actions in window</span><b>{{.CBActionsIn}}</b></div>
+  <div><span class="muted">Remaining</span><b>{{.CBRemaining}}</b></div>
+  <div><span class="muted">Suppressed (total)</span><b>{{.CBSuppressed}}</b></div>
+  <div><span class="muted">Dedup entries</span><b>{{.CBDedup}}</b></div>
+</div>
+
+<h3>Global dry-run
+  {{if .DryRun}}<span class="pill warn">ON</span>{{else}}<span class="pill ok">OFF</span>{{end}}
+</h3>
+{{if .DryRunCtl}}
+  <form hx-post="/control/dry-run" hx-target="#toast" hx-swap="innerHTML" class="inline">
+    {{if .DryRun}}
+      <input type="hidden" name="enabled" value="false">
+      <button type="submit">Disable dry-run (resume enforcement)</button>
+    {{else}}
+      <input type="hidden" name="enabled" value="true">
+      <button type="submit" class="warn">Enable dry-run (stop enforcing)</button>
+    {{end}}
+  </form>
+{{else}}
+  <p class="muted">Dry-run toggle unavailable.</p>
+{{end}}
+
+<form hx-post="/control/force-sync" hx-target="#toast" hx-swap="innerHTML" class="inline">
+  <button type="submit">Force reconcile now</button>
+</form>
+
+<h3>Subsystems</h3>
+<table class="tbl">
+  <thead><tr><th>Name</th><th>State</th><th>Programs</th><th>Drops</th></tr></thead>
+  <tbody>
+  {{range .Subsystems}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td>{{if not .Enabled}}<span class="muted" title="{{.Reason}}">disabled</span>
+          {{else if .Healthy}}<span class="ok">healthy</span>
+          {{else}}<span class="bad">unhealthy</span>{{end}}</td>
+      <td>{{.Programs}}</td>
+      <td>{{.Dropped}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>

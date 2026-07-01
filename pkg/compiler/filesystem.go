@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/s6t6/ebpf-remediation/pkg/rules"
+	"golang.org/x/sys/unix"
 )
 
 // ---------------------------------------------------------------------------
@@ -81,8 +82,15 @@ const (
 type InodeResolver func(path string) (dev uint32, inode uint64, err error)
 
 // DefaultInodeResolver uses the stat syscall to resolve path → (dev, inode).
-// On Linux, syscall.Stat_t.Dev is uint64; the low 32 bits hold the
-// kernel's u32 dev_t representation matching super_block.s_dev.
+//
+// Device-number encoding matters here: Go's syscall.Stat_t.Dev comes from the
+// stat(2) syscall, which encodes the device with glibc's new_encode_dev
+// (major<<8 | minor, with extra high bits). The BPF LSM hooks, however, read
+// the kernel's RAW super_block.s_dev via CO-RE, which is MKDEV(major,minor) =
+// major<<MINORBITS | minor (MINORBITS=20). The two encodings differ (e.g.
+// major=8,minor=32 → glibc 2080 vs kernel 8388640), so we MUST re-encode to the
+// kernel form or the (dev,inode) policy key never matches at runtime and the
+// rule silently does not enforce.
 func DefaultInodeResolver(path string) (uint32, uint64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -94,7 +102,12 @@ func DefaultInodeResolver(path string) (uint32, uint64, error) {
 		return 0, 0, fmt.Errorf("stat %q: unsupported platform (no Stat_t)", path)
 	}
 
-	return uint32(stat.Dev), stat.Ino, nil
+	// Re-encode glibc dev_t → kernel dev_t (MKDEV) to match super_block.s_dev.
+	const minorBits = 20
+	major := uint64(unix.Major(uint64(stat.Dev)))
+	minor := uint64(unix.Minor(uint64(stat.Dev)))
+	kernelDev := uint32((major << minorBits) | minor)
+	return kernelDev, stat.Ino, nil
 }
 
 // ---------------------------------------------------------------------------

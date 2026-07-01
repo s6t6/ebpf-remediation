@@ -160,8 +160,9 @@ _Static_assert(sizeof(struct net_key_v6) == 20,
  *
  * Byte map:
  *   [0]     action     — SENTINEL_NET_ACTION_*
- *   [1]     flags      — reserved for future use (written as 0)
- *   [2:4]   _pad       — alignment padding (zero)
+ *   [1]     flags      — SENTINEL_FLAG_* bitmask (dry-run, remediation)
+ *   [2]     tcp_flags  — required TCP flag bits (matched under tcp_flags_mask)
+ *   [3]     tcp_flags_mask — which TCP flag bits to test; 0 = no flag filter
  *   [4:8]   pps_limit  — packets-per-second threshold, host byte order
  *                         0 means no rate limiting
  *   [8:12]  burst_size — token bucket burst allowance, host byte order
@@ -172,12 +173,28 @@ _Static_assert(sizeof(struct net_key_v6) == 20,
  *   When pps_limit > 0 and the counter exceeds pps_limit + burst_size
  *   within the current window, the packet is dropped regardless of
  *   the action field. When pps_limit == 0, rate limiting is skipped.
+ *   SYN-flood detection is a separate, correlated detector
+ *   (xdp_synflood), not a flag on this value.
+ *
+ * Dry-run (flags & SENTINEL_FLAG_DRY_RUN): a drop rule does NOT drop —
+ * it passes the packet and emits EVENT_DRYRUN_DROP so an operator can
+ * see exactly what the rule WOULD block before enforcing it. Mirrors the
+ * filesystem/process dry-run semantics. The shared SENTINEL_FLAG_* bits
+ * (below) are reused here.
  * =================================================================== */
+
+/* TCP flag bits in byte 13 of the TCP header — used by the SYN-flood
+ * detector to correlate connection attempts (SYN) with completions (ACK)
+ * and aborts (RST). */
+#define SENTINEL_TCP_SYN 0x02
+#define SENTINEL_TCP_ACK 0x10
+#define SENTINEL_TCP_RST 0x04
 
 struct net_value {
     __u8  action;          /* [0]     SENTINEL_NET_ACTION_*            */
-    __u8  flags;           /* [1]     reserved, must be 0              */
-    __u16 _pad;            /* [2:4]   alignment, must be 0             */
+    __u8  flags;           /* [1]     SENTINEL_FLAG_* (dry-run, remed.) */
+    __u8  tcp_flags;       /* [2]     required TCP flag bits           */
+    __u8  tcp_flags_mask;  /* [3]     which flag bits to match; 0=off  */
     __u32 pps_limit;       /* [4:8]   host byte order, 0 = unlimited  */
     __u32 burst_size;      /* [8:12]  host byte order                  */
 };
@@ -446,6 +463,16 @@ _Static_assert(sizeof(struct proc_value) == 4,
  * emitted EVENT_PACKET_BLOCKED for audit matches, which caused the daemon
  * to auto-block the source from a single packet match. */
 #define EVENT_AUDIT_HIT           0x0105
+/* EVENT_SYN_FLOOD: a source exceeded the half-open-connection threshold — it
+ * sent more TCP SYNs that never completed the handshake (no matching ACK) than
+ * the configured limit. Distinct from EVENT_RATE_LIMIT_HIT: this is correlated
+ * (SYN vs ACK), so a legitimate burst of completed connections does NOT fire
+ * it. Userspace classifier maps it to ActionBlockSource. */
+#define EVENT_SYN_FLOOD           0x0106
+/* EVENT_DRYRUN_DROP: a drop rule with SENTINEL_FLAG_DRY_RUN matched. The
+ * packet was PASSED (not dropped); this event reports what would have been
+ * blocked. Userspace classifier maps it to alert-only (never auto-block). */
+#define EVENT_DRYRUN_DROP         0x0107
 
 /* Filesystem events (0x02xx) */
 #define EVENT_FILE_BLOCKED        0x0200

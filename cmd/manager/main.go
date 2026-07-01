@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"github.com/s6t6/ebpf-remediation/pkg/manager"
 	"github.com/s6t6/ebpf-remediation/pkg/metrics"
 	"github.com/s6t6/ebpf-remediation/pkg/rules"
+	"github.com/s6t6/ebpf-remediation/pkg/webui"
 )
 
 func main() {
@@ -158,6 +160,13 @@ func run(ctx context.Context, cfg daemon.Config) error {
 		return fmt.Errorf("map injector: %w", err)
 	}
 
+	// Seed runtime tunables (detection windows) into the kernel's
+	// sentinel_config map. Non-fatal: on failure the BPF programs fall back
+	// to the 1-second default windows.
+	if err := seedRuntimeConfig(ctx, injector, cfg); err != nil {
+		slog.Warn("seed runtime config failed; kernel uses default 1s windows", "err", err)
+	}
+
 	streamer, err := ebpf.NewRingBufStreamer(pmCfg.PinPrefix, fs.EnabledSubsystems())
 	if err != nil {
 		return fmt.Errorf("event streamer: %w", err)
@@ -195,6 +204,7 @@ func run(ctx context.Context, cfg daemon.Config) error {
 	} else {
 		pathWatcher = pw
 	}
+	defer pathWatcher.Close()
 
 	reconciler, err := manager.NewReconciler(cfg.Reconciler, parser, engine, injector, pathWatcher)
 	if err != nil {
@@ -250,9 +260,41 @@ func run(ctx context.Context, cfg daemon.Config) error {
 		Subsystems: fs.EnabledSubsystems(),
 	})
 
+	// Management web dashboard. Loopback-only by default (cfg.WebUIAddr);
+	// it can edit rules and toggle enforcement, so exposing it elsewhere
+	// requires an authenticating proxy in front. Started in a goroutine so
+	// a UI failure never takes down enforcement.
+	if cfg.WebUIIsEnabled() {
+		webDeps := webui.Deps{
+			Health:     d.Health,
+			Reconciler: reconciler,
+			Remediator: remediator,
+			Streamer:   streamer,
+			Injector:   injector,
+			Validator:  parser,
+			RuleDir:    cfg.RuleDirectory,
+			Subsystems: fs.EnabledSubsystems(),
+		}
+		// The concrete remediator supports a runtime dry-run toggle; wire it
+		// in if available (it isn't part of the Remediator interface).
+		if dr, ok := remediator.(webui.DryRunController); ok {
+			webDeps.DryRun = dr
+		}
+		webSrv, err := webui.NewServer(webDeps)
+		if err != nil {
+			return fmt.Errorf("web dashboard: %w", err)
+		}
+		go func() {
+			if err := webSrv.Serve(ctx, cfg.WebUIAddr); err != nil {
+				slog.Error("web dashboard exited with error", "err", err)
+			}
+		}()
+	}
+
 	slog.Info("daemon: starting",
 		"enabled_subsystems", d.EnabledSubsystems(),
 		"metrics_addr", metricsAddr,
+		"webui_addr", webUIAddrForLog(cfg),
 	)
 	return d.Run(ctx)
 }
@@ -339,6 +381,29 @@ func loadAndAttachPrograms(ctx context.Context, pm ebpf.ProgramManager, enabled 
 		}
 	}
 	return nil
+}
+
+// seedRuntimeConfig writes the daemon's tunable detection windows into the
+// kernel's pinned sentinel_config ARRAY map (single entry at index 0). Values
+// are host byte order to match how the BPF program reads the __u64 fields.
+func seedRuntimeConfig(ctx context.Context, inj ebpf.MapInjector, cfg daemon.Config) error {
+	val := make([]byte, 16)
+	binary.NativeEndian.PutUint64(val[0:8], uint64(cfg.RateWindow.Nanoseconds()))
+	binary.NativeEndian.PutUint64(val[8:16], uint64(cfg.BehaviorWindow.Nanoseconds()))
+	return inj.ApplyIncremental(ctx, []rules.IR{{
+		MapName: "sentinel_config",
+		Key:     []byte{0, 0, 0, 0}, // u32 index 0
+		Value:   val,
+	}})
+}
+
+// webUIAddrForLog returns the dashboard address for startup logging, or
+// "disabled" when the web UI is turned off.
+func webUIAddrForLog(cfg daemon.Config) string {
+	if !cfg.WebUIIsEnabled() {
+		return "disabled"
+	}
+	return cfg.WebUIAddr
 }
 
 // tailMapForHook returns the pinned PROG_ARRAY name used by the given hook's

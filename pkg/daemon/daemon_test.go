@@ -346,11 +346,16 @@ func TestReconcileConfigNegativeValuesRejected(t *testing.T) {
 
 // TestReconcileConfigZeroValuesDefaulted covers the still-OK path:
 // zero (unset) → default applied without error.
+// This test verifies not just that defaults are applied, but that they are
+// *reasonable* for the intended use case (fsnotify debouncing, periodic
+// reconciliation, error handling backoff).
 func TestReconcileConfigZeroValuesDefaulted(t *testing.T) {
 	cfg := &manager.ReconcileConfig{RuleDirectory: "/test"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("zero values should default cleanly, got: %v", err)
 	}
+	
+	// Verify defaults are applied
 	if cfg.FullSyncInterval != 30*time.Second {
 		t.Errorf("expected default FullSyncInterval, got %v", cfg.FullSyncInterval)
 	}
@@ -359,6 +364,43 @@ func TestReconcileConfigZeroValuesDefaulted(t *testing.T) {
 	}
 	if cfg.MaxConsecutiveErrors != 5 {
 		t.Errorf("expected default MaxConsecutiveErrors, got %d", cfg.MaxConsecutiveErrors)
+	}
+	
+	// Verify defaults are *sensible* for the use case:
+	// - FullSyncInterval should be reasonable (1s to 5min range)
+	if cfg.FullSyncInterval < 1*time.Second || cfg.FullSyncInterval > 5*time.Minute {
+		t.Errorf("FullSyncInterval should be reasonable for periodic reconciliation: %v", cfg.FullSyncInterval)
+	}
+	
+	// - WatchDebounce should be short enough to feel responsive (<1s) but
+	//   long enough to debounce rapid edits (>10ms)
+	if cfg.WatchDebounce < 10*time.Millisecond || cfg.WatchDebounce > 1*time.Second {
+		t.Errorf("WatchDebounce should be reasonable for fsnotify debouncing: %v", cfg.WatchDebounce)
+	}
+	
+	// - MaxConsecutiveErrors should be >0 to trigger backoff
+	if cfg.MaxConsecutiveErrors <= 0 {
+		t.Errorf("MaxConsecutiveErrors should be >0 to enable error backoff: %d", cfg.MaxConsecutiveErrors)
+	}
+	
+	// Verify operator can override defaults
+	cfgCustom := &manager.ReconcileConfig{
+		RuleDirectory:       "/custom",
+		FullSyncInterval:    60 * time.Second,
+		WatchDebounce:       1 * time.Second,
+		MaxConsecutiveErrors: 10,
+	}
+	if err := cfgCustom.Validate(); err != nil {
+		t.Fatalf("custom config should validate: %v", err)
+	}
+	if cfgCustom.FullSyncInterval != 60*time.Second {
+		t.Errorf("custom FullSyncInterval was overridden: got %v", cfgCustom.FullSyncInterval)
+	}
+	if cfgCustom.WatchDebounce != 1*time.Second {
+		t.Errorf("custom WatchDebounce was overridden: got %v", cfgCustom.WatchDebounce)
+	}
+	if cfgCustom.MaxConsecutiveErrors != 10 {
+		t.Errorf("custom MaxConsecutiveErrors was overridden: got %d", cfgCustom.MaxConsecutiveErrors)
 	}
 }
 

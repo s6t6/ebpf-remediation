@@ -1,0 +1,20 @@
+# Example: block inbound TCP/8080 from an untrusted source range.
+#
+# IMPORTANT — what XDP can and cannot match:
+#   These programs attach to a physical/virtual NIC and run in the driver
+#   RX path, BEFORE the kernel network stack. They therefore only see
+#   packets that actually arrive on that interface. Loopback traffic
+#   (127.0.0.0/8, ::1) travels over the `lo` device and NEVER reaches a
+#   NIC-attached XDP program, so a rule like prefix: 127.0.0.1/32 would
+#   compile but silently match nothing. Target the real source prefixes
+#   you expect on the wire instead.
+#
+# 203.0.113.0/24 is TEST-NET-3 (RFC 5737), used here purely as a stand-in
+# for an untrusted external range — replace it with yours.
+rules:
+  - id: block-inbound-tcp-8080
+    type: network_ingress
+    prefix: "203.0.113.0/24"
+    port: 8080
+    protocol: tcp
+    action: drop

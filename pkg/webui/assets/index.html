@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentinel — eBPF Remediation</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/htmx.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">🛡 <strong>Sentinel</strong> <span class="muted">eBPF auto-remediation</span></div>
+    <div id="toast-slot"><div id="toast"></div></div>
+  </header>
+
+  <main class="grid">
+    <!-- Status / health / circuit breaker -->
+    <section class="card span2" id="status"
+             hx-get="/fragments/status" hx-trigger="load, every 2s" hx-swap="innerHTML">
+      <div class="loading">loading status…</div>
+    </section>
+
+    <!-- Live event feed (SSE, vanilla JS) -->
+    <section class="card span2">
+      <h2>Live events <span class="muted" id="evt-count">0</span>
+        <button class="mini" onclick="clearEvents()">clear</button></h2>
+      <ul id="events" class="feed"><li class="muted">waiting for events…</li></ul>
+    </section>
+
+    <!-- Reconciler drift -->
+    <section class="card" id="drift"
+             hx-get="/fragments/drift" hx-trigger="load, every 5s" hx-swap="innerHTML">
+      <div class="loading">loading drift…</div>
+    </section>
+
+    <!-- Pending confirmations -->
+    <section class="card" id="pending"
+             hx-get="/fragments/pending" hx-trigger="load, every 3s" hx-swap="innerHTML">
+      <div class="loading">loading pending…</div>
+    </section>
+
+    <!-- Recent remediations -->
+    <section class="card span2" id="remediations"
+             hx-get="/fragments/remediations" hx-trigger="load, every 3s" hx-swap="innerHTML">
+      <div class="loading">loading remediations…</div>
+    </section>
+
+    <!-- Runtime blocklist -->
+    <section class="card" id="blocklist"
+             hx-get="/fragments/blocklist" hx-trigger="load, every 5s" hx-swap="innerHTML">
+      <div class="loading">loading blocklist…</div>
+    </section>
+
+    <!-- Rules list -->
+    <section class="card span2" id="rules"
+             hx-get="/fragments/rules" hx-trigger="load, every 10s, rulesChanged from:body" hx-swap="innerHTML">
+      <div class="loading">loading rules…</div>
+    </section>
+
+    <!-- Rule editor (structured form, filled on demand) -->
+    <section class="card span2" id="editor">
+      <div class="editor-placeholder muted">
+        Select a rule's <b>Edit</b> button, or click <b>+ New rule</b> to create one.
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // Live event feed via Server-Sent Events. htmx handles everything else;
+    // this is the only bespoke JS, kept deliberately small.
+    let evtCount = 0;
+    const feed = document.getElementById("events");
+    const counter = document.getElementById("evt-count");
+    const MAX = 200;
+
+    function clearEvents() {
+      feed.innerHTML = '<li class="muted">cleared</li>';
+    }
+
+    const es = new EventSource("/events");
+    es.addEventListener("kernel", (e) => {
+      const d = JSON.parse(e.data);
+      if (feed.firstChild && feed.firstChild.classList && feed.firstChild.classList.contains("muted")) {
+        feed.innerHTML = "";
+      }
+      const li = document.createElement("li");
+      const t = new Date().toLocaleTimeString();
+      li.innerHTML =
+        '<span class="ts">' + t + '</span>' +
+        '<span class="tag tag-' + d.subsystem + '">' + d.subsystem + '</span>' +
+        '<span class="etype">' + d.type + '</span>' +
+        '<span class="src">' + (d.source || '') + '</span>';
+      feed.prepend(li);
+      while (feed.childElementCount > MAX) feed.removeChild(feed.lastChild);
+      counter.textContent = (++evtCount);
+    });
+    es.onerror = () => { /* browser auto-reconnects */ };
+  </script>
+</body>
+</html>

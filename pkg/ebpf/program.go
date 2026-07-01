@@ -12,38 +12,39 @@ import "context"
 //
 // Lifecycle phases:
 //
-//   Clean startup:
-//     1. FeatureDetector determines available subsystems
-//     2. ProgramManager.LoadAll() loads programs for enabled subsystems
-//     3. ProgramManager.AttachAll() hooks them to XDP/TC/LSM targets
+//	Clean startup:
+//	  1. FeatureDetector determines available subsystems
+//	  2. ProgramManager.LoadAll() loads programs for enabled subsystems
+//	  3. ProgramManager.AttachAll() hooks them to XDP/TC/LSM targets
 //
-//   Crash recovery (daemon restarts, programs still pinned):
-//     1. ProgramManager.Reclaim() scans /sys/fs/bpf/sentinel/ for pins
-//     2. For each pinned program, verify it's still attached and healthy
-//     3. Reclaimed programs are adopted — no reload needed
-//     4. Programs that are pinned but detached are re-attached
-//     5. Programs that are corrupt or stale are torn down and reloaded
+//	Crash recovery (daemon restarts, programs still pinned):
+//	  1. ProgramManager.Reclaim() scans /sys/fs/bpf/sentinel/ for pins
+//	  2. For each pinned program, verify it's still attached and healthy
+//	  3. Reclaimed programs are adopted — no reload needed
+//	  4. Programs that are pinned but detached are re-attached
+//	  5. Programs that are corrupt or stale are torn down and reloaded
 //
-//   Hot replacement (program update without traffic interruption):
-//     1. Load new program version
-//     2. Atomically replace via XDP_FLAGS_REPLACE / tc filter replace
-//     3. Verify new program is running (check run count delta)
-//     4. Close old program FD
+//	Hot replacement (program update without traffic interruption):
+//	  1. Load new program version
+//	  2. Atomically replace via XDP_FLAGS_REPLACE / tc filter replace
+//	  3. Verify new program is running (check run count delta)
+//	  4. Close old program FD
 //
-//   Graceful shutdown:
-//     1. DetachAll() removes all hooks
-//     2. Programs remain pinned (for crash recovery on next start)
-//        OR are unpinned (for clean uninstall) depending on config
+//	Graceful shutdown:
+//	  1. DetachAll() removes all hooks
+//	  2. Programs remain pinned (for crash recovery on next start)
+//	     OR are unpinned (for clean uninstall) depending on config
 //
 // Tail call budget tracking:
-//   The kernel enforces a maximum of 33 tail calls per execution chain.
-//   ProgramManager tracks the allocated depth per pipeline:
-//     XDP:      3 stages (parser → blocklist → rate limiter)
-//     TC in:    2 stages (conntrack → L7 analysis)
-//     TC out:   1 stage  (egress filter)
-//     LSM:      1 per hook (no chaining)
-//   Total used: 7 of 33. The manager rejects program registrations
-//   that would exceed the budget for a pipeline.
+//
+//	The kernel enforces a maximum of 33 tail calls per execution chain.
+//	ProgramManager tracks the allocated depth per pipeline:
+//	  XDP:      3 stages (parser → blocklist → rate limiter)
+//	  TC in:    2 stages (conntrack → L7 analysis)
+//	  TC out:   1 stage  (egress filter)
+//	  LSM:      1 per hook (no chaining)
+//	Total used: 7 of 33. The manager rejects program registrations
+//	that would exceed the budget for a pipeline.
 type ProgramManager interface {
 	// -----------------------------------------------------------------------
 	// Individual program operations

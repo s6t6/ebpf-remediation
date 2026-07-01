@@ -1,0 +1,18 @@
+<h2>Reconciler drift</h2>
+{{if not .HasReport}}
+  <p class="muted">No reconciliation has run yet.</p>
+{{else}}
+  <p>
+    {{if .InSync}}<span class="pill ok">in sync</span>{{else}}<span class="pill warn">drift</span>{{end}}
+    <span class="muted">at {{.When}}</span>
+  </p>
+  <div class="kv">
+    <div><span class="muted">Missing</span><b>{{len .Missing}}</b></div>
+    <div><span class="muted">Stale</span><b>{{len .Stale}}</b></div>
+    <div><span class="muted">Modified</span><b>{{len .Modified}}</b></div>
+    <div><span class="muted">Healthy</span><b>{{.Healthy}}</b></div>
+  </div>
+  {{if .Missing}}<p class="muted small">missing: {{join .Missing ", "}}</p>{{end}}
+  {{if .Stale}}<p class="muted small">stale: {{join .Stale ", "}}</p>{{end}}
+  {{if .Modified}}<p class="muted small">modified: {{join .Modified ", "}}</p>{{end}}
+{{end}}
