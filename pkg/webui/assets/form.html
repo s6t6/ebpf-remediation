@@ -68,8 +68,6 @@
     <button type="submit" class="primary">Validate &amp; save</button>
     <button type="button" hx-get="/rules/close" hx-target="#editor" hx-swap="innerHTML">Cancel</button>
   </div>
-  <p class="muted small">Fields and actions come from the rule compiler — only rules it accepts can be built here.
-     The form is converted to YAML and validated before saving; an invalid rule is rejected and nothing is written.</p>
 </form>
 
 <script>
@@ -84,25 +82,93 @@
     var acts = ACTIONS[typeSel.value] || [];
     var keep = want || actSel.value;
     actSel.innerHTML = "";
+    
+    var matchFound = false;
     acts.forEach(function (a) {
       var o = document.createElement("option");
       o.value = a; o.textContent = a;
-      if (a === keep) o.selected = true;
+      if (a === keep) {
+          o.selected = true;
+          matchFound = true;
+      }
       actSel.appendChild(o);
     });
+
+    if (!matchFound && acts.length > 0) {
+        actSel.value = acts[0];
+    }
   }
+
   function showFields() {
     var t = typeSel.value;
     form.querySelectorAll(".rule-field").forEach(function (el) {
       var types = (el.dataset.types || "").split(" ");
-      el.style.display = (types.indexOf(t) >= 0) ? "" : "none";
+      var isVisible = (types.indexOf(t) >= 0);
+      el.style.display = isVisible ? "" : "none";
     });
   }
-  function refresh(wantAction) { rebuildActions(wantAction); showFields(); }
 
-  // Initialise from server-rendered state, then react to type changes.
+  function enforceMutualExclusivity() {
+    // 1. Require Confirmation is only valid for "kill" actions
+    var confirmChk = document.querySelector("input[name='rem_confirm']");
+    if (confirmChk) {
+        var isConfirmable = (actSel.value === "kill");
+        confirmChk.disabled = !isConfirmable;
+        confirmChk.parentElement.style.opacity = isConfirmable ? "1" : "0.5";
+        if (!isConfirmable) confirmChk.checked = false;
+    }
+
+    // 2. tcp_flags and syn_flood require protocol: tcp
+    var protoSel = document.querySelector("select[name='protocol']");
+    if (protoSel && protoSel.offsetParent !== null) {
+        var isTCP = (protoSel.value === "tcp");
+        
+        var tcpFlagsRow = document.querySelector(".rule-field[data-field='tcp_flags']");
+        if (tcpFlagsRow) tcpFlagsRow.style.display = isTCP ? "" : "none";
+
+        var synFloodRow = document.querySelector(".rule-field[data-field='syn_flood_max_open']");
+        if (synFloodRow) synFloodRow.style.display = isTCP ? "" : "none";
+    }
+
+    // 3. Inode raw entry disables path/binary resolution
+    var inodeInput = document.querySelector("input[name='inode']");
+    var pathInput = document.querySelector("input[name='path']");
+    var binaryInput = document.querySelector("input[name='binary']");
+    
+    if (inodeInput && inodeInput.offsetParent !== null) {
+        var hasInode = parseInt(inodeInput.value, 10) > 0;
+        
+        if (pathInput) {
+            pathInput.disabled = hasInode;
+            pathInput.parentElement.style.opacity = hasInode ? "0.5" : "1";
+            if (hasInode) pathInput.value = "";
+        }
+        if (binaryInput) {
+            binaryInput.disabled = hasInode;
+            binaryInput.parentElement.style.opacity = hasInode ? "0.5" : "1";
+            if (hasInode) binaryInput.value = "";
+        }
+    }
+  }
+
+  function refresh(wantAction) { 
+      rebuildActions(wantAction); 
+      showFields(); 
+      enforceMutualExclusivity(); 
+  }
+
+  // Initialise state
   refresh(form.dataset.action);
+
+  // Event Listeners for cascading UI updates
   typeSel.addEventListener("change", function () { refresh(); });
+  actSel.addEventListener("change", enforceMutualExclusivity);
+  
+  var protoSel = document.querySelector("select[name='protocol']");
+  if (protoSel) protoSel.addEventListener("change", enforceMutualExclusivity);
+  
+  var inodeInput = document.querySelector("input[name='inode']");
+  if (inodeInput) inodeInput.addEventListener("input", enforceMutualExclusivity);
 })();
 </script>
 {{end}}

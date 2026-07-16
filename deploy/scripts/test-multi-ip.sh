@@ -78,7 +78,7 @@ ip netns exec "$NETNS" bash -c "
     for i in \$(seq 0 $((NUM_ATTACKERS - 1))); do
         SPOOF_IP=${BASE_PREFIX}.\$((BASE_OCTET + i))
         echo '  Spawning attacker '\$SPOOF_IP' -> $TARGET:$PORT'
-        hping3 -S -p $PORT --flood -a \$SPOOF_IP $TARGET 2>/dev/null &
+        hping3 -A -p $PORT --flood -a \$SPOOF_IP $TARGET 2>/dev/null &
     done
     sleep $DURATION
     pkill -f 'hping3.*$TARGET' 2>/dev/null || true

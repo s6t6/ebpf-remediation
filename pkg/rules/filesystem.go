@@ -36,11 +36,11 @@ func (r *FSRule) Validate() error {
 	if r.ID == "" {
 		return &ValidationError{RuleID: "(empty)", Field: "id", Reason: "must not be empty"}
 	}
-	if r.FSRuleType != TypeFSBlock && r.FSRuleType != TypeFSAudit {
+	if r.FSRuleType != TypeFSOpen && r.FSRuleType != TypeFSSetattr {
 		return &ValidationError{
 			RuleID: r.ID,
 			Field:  "type",
-			Reason: fmt.Sprintf("must be %q or %q, got %q", TypeFSBlock, TypeFSAudit, r.FSRuleType),
+			Reason: fmt.Sprintf("must be %q or %q, got %q", TypeFSOpen, TypeFSSetattr, r.FSRuleType),
 		}
 	}
 	if r.Path == "" && r.Inode == 0 {

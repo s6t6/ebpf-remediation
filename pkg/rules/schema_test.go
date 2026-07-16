@@ -23,7 +23,7 @@ func minimalValidRule(t RuleType, action Action) Rule {
 			Protocol:   ProtoAny,
 			RuleAction: action,
 		}
-	case TypeFSBlock, TypeFSAudit:
+	case TypeFSOpen, TypeFSSetattr:
 		return &FSRule{
 			ID:         "r",
 			FSRuleType: t,

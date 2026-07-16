@@ -47,8 +47,8 @@ const (
 	TypeNetworkEgress  RuleType = "network_egress"
 
 	// Filesystem
-	TypeFSBlock RuleType = "fs_block"
-	TypeFSAudit RuleType = "fs_audit"
+	TypeFSOpen    RuleType = "fs_open"
+	TypeFSSetattr RuleType = "fs_setattr"
 
 	// Process
 	TypeProcessExec    RuleType = "process_exec"
@@ -61,8 +61,8 @@ const (
 var RuleTypeSubsystem = map[RuleType]Subsystem{
 	TypeNetworkIngress: SubsystemNetwork,
 	TypeNetworkEgress:  SubsystemNetwork,
-	TypeFSBlock:        SubsystemFilesystem,
-	TypeFSAudit:        SubsystemFilesystem,
+	TypeFSOpen:         SubsystemFilesystem,
+	TypeFSSetattr:      SubsystemFilesystem,
 	TypeProcessExec:    SubsystemProcess,
 	TypeProcessSetattr: SubsystemProcess,
 	TypeProcessCaps:    SubsystemProcess,

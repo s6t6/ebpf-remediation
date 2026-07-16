@@ -67,7 +67,7 @@ echo ""
 
 # ---- attack ----
 ip netns exec "$NETNS" bash -c "
-    hping3 -S -p $PORT --flood $TARGET 2>&1 &
+    hping3 -A -p $PORT --flood $TARGET 2>&1 &
     HPING_PID=\$!
     sleep $DURATION
     kill \$HPING_PID 2>/dev/null

@@ -72,7 +72,7 @@ func subsystemForType(t string) string {
 	switch t {
 	case "network_ingress", "network_egress":
 		return "network"
-	case "fs_block", "fs_audit":
+	case "fs_open", "fs_setattr":
 		return "filesystem"
 	case "process_exec", "process_setattr", "process_caps":
 		return "process"

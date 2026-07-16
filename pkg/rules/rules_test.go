@@ -83,7 +83,7 @@ func TestRemediationErrorError(t *testing.T) {
 func TestValidRuleType(t *testing.T) {
 	for _, rt := range []RuleType{
 		TypeNetworkIngress, TypeNetworkEgress,
-		TypeFSBlock, TypeFSAudit,
+		TypeFSOpen, TypeFSSetattr,
 		TypeProcessExec, TypeProcessSetattr, TypeProcessCaps,
 	} {
 		if !ValidRuleType(rt) {
@@ -240,8 +240,8 @@ func TestValidProtocol(t *testing.T) {
 // ===========================================================================
 
 func TestFSRuleAccessors(t *testing.T) {
-	r := &FSRule{ID: "f1", FSRuleType: TypeFSBlock}
-	if r.RuleID() != "f1" || r.Type() != TypeFSBlock || r.Subsystem() != SubsystemFilesystem {
+	r := &FSRule{ID: "f1", FSRuleType: TypeFSOpen}
+	if r.RuleID() != "f1" || r.Type() != TypeFSOpen || r.Subsystem() != SubsystemFilesystem {
 		t.Errorf("accessors")
 	}
 }
@@ -251,10 +251,10 @@ func TestFSRuleValidateHappyPath(t *testing.T) {
 		name string
 		r    *FSRule
 	}{
-		{"block by path", &FSRule{ID: "f1", FSRuleType: TypeFSBlock, Path: "/etc/passwd", RuleAction: ActionDeny}},
-		{"block by inode", &FSRule{ID: "f2", FSRuleType: TypeFSBlock, Inode: 12345, RuleAction: ActionKill}},
-		{"audit", &FSRule{ID: "f3", FSRuleType: TypeFSAudit, Path: "/var/log/syslog", RuleAction: ActionAudit}},
-		{"suspend", &FSRule{ID: "f4", FSRuleType: TypeFSBlock, Path: "/x", RuleAction: ActionSuspend}},
+		{"block by path", &FSRule{ID: "f1", FSRuleType: TypeFSOpen, Path: "/etc/passwd", RuleAction: ActionDeny}},
+		{"block by inode", &FSRule{ID: "f2", FSRuleType: TypeFSSetattr, Inode: 12345, RuleAction: ActionKill}},
+		{"audit", &FSRule{ID: "f3", FSRuleType: TypeFSOpen, Path: "/var/log/syslog", RuleAction: ActionAudit}},
+		{"suspend", &FSRule{ID: "f4", FSRuleType: TypeFSSetattr, Path: "/x", RuleAction: ActionSuspend}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if err := c.r.Validate(); err != nil {
@@ -270,12 +270,12 @@ func TestFSRuleValidateErrors(t *testing.T) {
 		r     *FSRule
 		field string
 	}{
-		{"empty id", &FSRule{FSRuleType: TypeFSBlock, Path: "/x", RuleAction: ActionDeny}, "id"},
+		{"empty id", &FSRule{FSRuleType: TypeFSOpen, Path: "/x", RuleAction: ActionDeny}, "id"},
 		{"bad type", &FSRule{ID: "f1", FSRuleType: "weird", Path: "/x", RuleAction: ActionDeny}, "type"},
-		{"no path and no inode", &FSRule{ID: "f1", FSRuleType: TypeFSBlock, RuleAction: ActionDeny}, "path"},
-		{"bad action drop", &FSRule{ID: "f1", FSRuleType: TypeFSBlock, Path: "/x", RuleAction: ActionDrop}, "action"},
-		{"audit + kill contradiction", &FSRule{ID: "f1", FSRuleType: TypeFSAudit, Path: "/x", RuleAction: ActionKill}, "action"},
-		{"audit + suspend contradiction", &FSRule{ID: "f1", FSRuleType: TypeFSAudit, Path: "/x", RuleAction: ActionSuspend}, "action"},
+		{"no path and no inode", &FSRule{ID: "f1", FSRuleType: TypeFSOpen, RuleAction: ActionDeny}, "path"},
+		{"bad action drop", &FSRule{ID: "f1", FSRuleType: TypeFSOpen, Path: "/x", RuleAction: ActionDrop}, "action"},
+		{"audit + kill contradiction", &FSRule{ID: "f1", FSRuleType: TypeFSSetattr, Path: "/x", RuleAction: ActionKill}, "action"},
+		{"audit + suspend contradiction", &FSRule{ID: "f1", FSRuleType: TypeFSSetattr, Path: "/x", RuleAction: ActionSuspend}, "action"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -1,20 +1,10 @@
-# Rate-limit demo rule.
-#
-# Limits packets per second from a /32 source prefix. When a single
-# source IP exceeds the threshold, excess packets are dropped at XDP.
-# Targets the netns-host veth subnet.
 rules:
-  - id: demo-rate-limit
-    type: network_ingress
-    direction: network_ingress
-    prefix: "10.99.0.2/32"
-    port: 8000
-    protocol: tcp
-    action: audit
-    rate_limit:
-      packets_per_second: 500
-      burst_size: 50
-    remediation:
-      enabled: true
-      require_confirmation: false
-      dry_run: false
+    - id: demo-single-ip
+      type: network_ingress
+      action: drop
+      prefix: 10.99.0.2/32
+      port: 8000
+      protocol: tcp
+      rate_limit:
+        packets_per_second: 500
+        burst_size: 50

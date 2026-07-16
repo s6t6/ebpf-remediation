@@ -151,7 +151,7 @@ func NewFSCompiler(opts ...FSCompilerOption) *FSCompiler {
 // CanCompile returns true for fs_block and fs_audit rules.
 func (c *FSCompiler) CanCompile(rule rules.Rule) bool {
 	switch rule.Type() {
-	case rules.TypeFSBlock, rules.TypeFSAudit:
+	case rules.TypeFSOpen, rules.TypeFSSetattr:
 		return true
 	default:
 		return false

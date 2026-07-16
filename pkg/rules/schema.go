@@ -19,8 +19,8 @@ import (
 var validActionsByType = map[RuleType][]Action{
 	TypeNetworkIngress: {ActionDrop, ActionAllow, ActionAudit},
 	TypeNetworkEgress:  {ActionDrop, ActionAllow, ActionAudit},
-	TypeFSBlock:        {ActionDeny, ActionAudit, ActionKill, ActionSuspend},
-	TypeFSAudit:        {ActionDeny, ActionAudit},
+	TypeFSOpen:         {ActionDeny, ActionAudit, ActionKill, ActionSuspend},
+	TypeFSSetattr:      {ActionDeny, ActionAudit, ActionKill, ActionSuspend},
 	TypeProcessExec:    {ActionDeny, ActionAllow, ActionKill, ActionAudit},
 	TypeProcessSetattr: {ActionDeny, ActionAudit},
 	TypeProcessCaps:    {ActionDeny, ActionAudit, ActionAllow},

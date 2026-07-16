@@ -52,15 +52,15 @@ type typeOption struct {
 var orderedTypes = []typeOption{
 	{"network_ingress", "network", "Network — ingress"},
 	{"network_egress", "network", "Network — egress"},
-	{"fs_block", "filesystem", "Filesystem — block"},
-	{"fs_audit", "filesystem", "Filesystem — audit"},
+	{"fs_open", "filesystem", "Filesystem — open/access"},
+	{"fs_setattr", "filesystem", "Filesystem — setattr (chmod/chown)"},
 	{"process_exec", "process", "Process — exec"},
 	{"process_setattr", "process", "Process — setattr (SUID/SGID)"},
 	{"process_caps", "process", "Process — capability"},
 }
 
 func networkTypes() []string { return []string{"network_ingress", "network_egress"} }
-func fsTypes() []string      { return []string{"fs_block", "fs_audit"} }
+func fsTypes() []string      { return []string{"fs_open", "fs_setattr"} }
 
 // typeGroup is an <optgroup> for the rule-type dropdown.
 type typeGroup struct {
