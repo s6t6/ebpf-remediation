@@ -1,0 +1,59 @@
+# Compiled binaries
+ebpfd
+kpi2bench
+kpi5matrix
+webui-demo
+
+# Generated BPF object files
+pkg/ebpf/*_bpfel.o
+pkg/ebpf/*_bpfeb.o
+bpf/*.o
+
+# Generated BPF Go bindings (bpf2go output)
+pkg/ebpf/*_bpfel.go
+pkg/ebpf/*_bpfeb.go
+
+# Go build/test artifacts
+*.test
+*.out
+*.prof
+*.pprof
+*.coverprofile
+coverage.*
+*.profraw
+*.profdata
+
+# Documentation (thesis, diagrams, generated PDFs)
+docs/
+
+# Shared libraries / binaries
+*.exe
+*.dll
+*.so
+*.dylib
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Debug
+__debug_bin
+dlv-debug*
+
+# Secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Temp
+tmp/
+*.tmp
+*.log
